@@ -2,7 +2,10 @@ name: Build macOS DMG
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:

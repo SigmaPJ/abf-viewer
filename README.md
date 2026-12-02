@@ -62,6 +62,9 @@ pip install -r requirements.txt
 python abfview.py [file1.abf file2.abf ...]
 ```
 
+每次推送到 `main`，GitHub Actions 会自动构建 dmg（在 Actions 页面的 Artifacts 下载）；
+在 GitHub 上发布 Release（标签 `vX.Y.Z`）时，dmg 会自动附到该 Release。
+
 自己打包 dmg（需在 macOS 上）：
 
 ```bash
