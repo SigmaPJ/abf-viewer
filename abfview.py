@@ -2245,7 +2245,7 @@ class FileView(QtWidgets.QWidget):
         ax.setWidth(AXIS_WIDTH)
         ax.setStyle(showValues=False, tickLength=0)
         ax.setPen(pg.mkPen("#c8ccd2"))
-        ax.setLabel("缩略图")
+        ax.setLabel("缩略图", color="#555555")
         self.ov_curve = pg.PlotCurveItem(pen=pg.mkPen("#6b7a90", width=1))
         self.ov_curve.setZValue(-1)
         p.addItem(self.ov_curve)
