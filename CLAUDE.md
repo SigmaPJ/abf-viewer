@@ -8,7 +8,12 @@
   支持变长 sweep（`_synchArraySection.lLength`）。后台线程建多级 min/max 金字塔（基础 bin 8，每级 ×4）；
   `envelope()` 只返回屏幕像素量级的点（金字塔没建好时对可见区间现场求 min/max，不阻塞）。
   命令波形用 `abf.stimulusByChannel[ch].stimulusWaveform(sweep)`（不需要加载数据）。
-- `DragAxis(pg.AxisItem)`：坐标轴鼠标交互（当前：左键拖动 = 橡皮筋拉伸 scale，Shift = 平移，双击 = 该轴自动缩放）。
+- `DragAxis(pg.AxisItem)`：Clampfit 式坐标轴——左键沿轴拖出一段 = 缩放到该段（FileView 画选区带），⇧ = 平移，⌥ = 橡皮筋拉伸，
+  双击 = 范围对话框，右键 = 菜单；`shape()` 只返回坐标轴本身（开 grid 时 boundingRect 盖住整个绘图区）。轴上挂 `AxisButton` 小三角。
+- `DataBox(pg.ViewBox)`：⌘/Ctrl+拖动 = 区域缩放（临时切 RectMode，`showAxRect` 不留边），⇧+单击 = Bring Cursors，右键 = 中文菜单。
+- `OverviewBox` + `ViewRegion`：底部缩略图和视窗框；`ViewRegion` 自己判断是否按在两边 6 px 内（不靠 pyqtgraph 的 hover 选线）。
+  注意 LinearRegionItem 松手时只发 `sigRegionChangeFinished`，两个信号都要接。
+- 缩放历史：`_view_changed` 把一串连续变化（拖动、滚轮）合成一步；键盘 / 按钮 / 框选这类一次性操作用 `@view_step` 各算一步。
 - `FileView`：一个标签页 = 一个文件。左侧 `QSplitter` 竖排每个通道一个 `PlotWidget`（x 轴联动），可选命令波形面板；右侧面板（信息、sweep、通道、范围输入、cursor 读数、tag 列表）。
   曲线用 `PlotCurveItem`，`_redraw_curves()` 在 x 范围变化/尺寸变化时按可见区间重新取 envelope（QTimer 合并）。
   叠加模式把所有 sweep 拼成一条带 NaN 的曲线（`connect="finite"`）。4 根 cursor（1-2、3-4 两对），读数用 memmap 直接算。
@@ -31,15 +36,19 @@
 - `.github/workflows/release.yml`：推送到 main（忽略 *.md 和 docs/）时在 `macos-15`（arm64）和 `macos-15-intel` 上构建 dmg，作为 Artifacts；
   GitHub 上发布 Release（标签 `vX.Y.Z`）时自动把 dmg 附到 Release。发新版前记得改 `__version__`。
 
-## 待做（用户 2026-12-02 提出，优先）
+## Clampfit 参考
 
-用户原话：“win 里面不是这个逻辑，放大缩小一定是在坐标轴上拖动一部分区域才能放大缩小的，并且有根据数据自适应显示 y 和显示全局数据等等的这种按钮，非常方便，拖动的时候是有左右的拉条可以拖动的，当然我推荐你可以用缩略图可能还更方便”
+- 用户本地有 pCLAMP 11.2.2 安装包（`/Volumes/NERCN电生理/常用软件/pCLAMP_11_2_2.exe`）。`7zz e` 能直接解出
+  `data/OFFLINE/3E319FE2/FF14AB17/clampfit.chm`，再 `7zz x` 得到 HTML 帮助；最有用的是
+  `Analysis_Window_Shortcuts.htm`（各区域鼠标操作）和 `Keyboard_and_Mouse_Shortcuts.htm`（快捷键表）。
+- 只做静态分析，对齐操作习惯；不要把 Molecular Devices 的图标 / 图片 / 文本放进这个公开仓库。
 
-1. **坐标轴框选缩放（Clampfit 逻辑）**：在 X 轴或 Y 轴上按住左键拖出一段区间，松开后该轴缩放到这段区间；拖动过程中在图上显示半透明的选区带。
-   替换掉现在的“橡皮筋拉伸”（可以保留到 Option+拖动）；Shift+拖动 平移、双击坐标轴 自动缩放 可保留。
-2. **工具栏按钮**（绘图区上方）：全局显示（X 全程 + Y 适配）、Y 自适应当前可见数据、X 全程、X/Y 放大缩小、
-   **上一视图（缩放历史，可撤销）**，可以加一个“Y 跟随”开关（翻 sweep 或平移时自动适配 Y）。按钮要有 tooltip 和对应快捷键。
-3. **缩略图 / 拉条**：绘图区底部加一条概览图（overview），显示整条 sweep 或整个文件的全貌，
-   用可拖动的区域框（`pg.LinearRegionItem`）表示当前视窗：拖动框 = 平移，拖动框的两边 = 缩放，点击概览其他位置 = 跳转过去。
-   主视图范围变化时同步更新框的位置（注意防止循环触发）。可以在概览上也标出 tag。
-4. 改完后更新 README 的快捷键 / 鼠标操作说明和 `HELP_TEXT`，版本号升到 0.3.0。
+## 已完成（0.3.0，2026-12-02）
+
+坐标轴拖选缩放、⌘+拖动区域缩放、▲▼◀▶ 轴按钮、工具栏（上一视图 / 满量程 / X 全程 / Y 自动 / 全局适配 / ×2 / cursor 之间 / Y 跟随 / 框选 / 缩略图）、
+缩放历史、底部缩略图拉条、Clampfit 快捷键（, . Enter 0 F8 PgUp/PgDn）、Y 自动按 Clampfit 的 90% 占满。
+
+## 可以继续做
+
+- Clampfit 的“当前通道”（active signal，⇧PgUp/PgDn 切换）概念；PgUp/PgDn 目前平移所有通道。
+- 在绘图区单击选中某条 sweep（叠加模式下）。

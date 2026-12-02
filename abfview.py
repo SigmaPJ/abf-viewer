@@ -5,12 +5,13 @@ ABF Viewer —— 快速 ABF 查看器（类 Clampfit 浏览体验）
 * 只解析文件头 + 内存映射数据：打开任何大小的文件都只要几毫秒
 * 多级 min/max 降采样：每次只画屏幕像素数量级的点，缩放/拖动不卡
 * 标签页：多个 ABF 同时打开
-* 坐标轴拖动改 scale、通道分隔线拖动改高度、四根 cursor 量 Δt
+* Clampfit 式缩放：坐标轴上拖出一段放大、缩放历史、底部缩略图拉条、四根 cursor 量 Δt
 
 依赖: pip3 install pyabf pyqtgraph PySide6
 用法: python3 abfview.py [a.abf b.abf ...]   （也可以拖进窗口）
 按 H 查看全部快捷键
 """
+import functools
 import os
 import sys
 import threading
@@ -20,7 +21,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 APP_NAME = "ABF Viewer"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
@@ -40,31 +41,43 @@ HELP_TEXT = """\
   ⌘O            打开（可多选，每个文件一个标签页；也可拖入窗口）
   ⌘W            关闭当前标签页
   ⌘⇧] / ⌘⇧[     下一个 / 上一个标签页（也可 ⌃Tab）  ⌘1…⌘9  第 n 个标签页
-  [  /  ]       在当前标签页里换成同文件夹的上一个 / 下一个 ABF
+  F8 / ⇧F8      在当前标签页里换成同文件夹的下一个 / 上一个 ABF（也可 ] / [）
   I             显示完整 ABF 头信息
 
 浏览
-  ← / →         上一个 / 下一个 sweep（连续模式下为左右平移半屏）
+  . / ,         下一个 / 上一个 sweep（同 Clampfit，按不按 ⇧ 都行；也可 → / ←）
+                连续模式下为左右平移半屏
   Home / End    第一个 / 最后一个 sweep
+  Enter         只看当前 sweep ↔ 叠加全部 sweep（也可 O）
   T             sweep 模式 ↔ 连续（拼接）模式
-  O             叠加显示所有 sweep（灰色）
   C             显示 / 隐藏刺激命令波形
 
-缩放（类 Clampfit）
-  在坐标轴上左键拖动   拉伸 / 压缩 scale：抓住的刻度跟着鼠标走，
-                     离得远的那一端固定不动
-  ⇧ + 拖动坐标轴       平移该轴
-  双击坐标轴           该轴自动缩放
-  拖动通道之间的分隔线   改变各通道的高度
+缩放（照 Clampfit 的习惯；绘图区上方工具栏有对应按钮）
+  在坐标轴上拖出一段     该轴放大到这一段（鼠标是放大镜，拖动时显示选区带）
+  ⌘ + 拖动绘图区       区域缩放（Zoom Area）：X、Y 一起放大到框住的范围
+  Y 轴栏左下 ▲ ▼        该通道 Y 放大 / 缩小 ×2（以中间为准）
+  X 轴左端 ◀ ▶         X 缩小 / 放大 ×2（左端不动）
+  双击坐标轴           设置该轴范围
+  右键坐标轴 / 绘图区    菜单：自动缩放、满量程、×2、cursor 之间、设置范围…
+  ⇧ + 拖动坐标轴       平移该轴      ⌥ + 拖动坐标轴  拉伸 / 压缩 scale
   滚轮                缩放；在坐标轴上滚动只缩放该轴
-  ↑ / ↓             X 放大 / 缩小      ⇧↑ / ⇧↓  Y 放大 / 缩小
-  A  全部自动缩放     X  X 轴恢复完整     Y  Y 轴适配可见数据
-  Z  切换框选缩放 / 拖动平移
+  拖动通道之间的分隔线   改变各通道的高度
+  ⌘Z 或 ⌫  上一视图（撤销缩放 / 平移）    ⇧⌘Z  重做
+  Y  全部 Y 自动（可见数据占 90%）   X  X 全程   ⇧A  满量程（X 全程 + Y 采集满量程）
+  A  全局适配（X 全程 + Y 自动）    B  X 缩放到 cursor 之间
+  ↑ / ↓  X 放大 / 缩小（左端不动）  ⇧↑ / ⇧↓  Y 放大 / 缩小   PgUp / PgDn  Y 上下平移
+  F  Y 跟随：翻 sweep / 平移时自动适配 Y
+  Z  绘图区普通拖动：平移 ↔ 框选缩放
   右侧面板直接输入 X / Y 范围，回车生效
+
+缩略图（底部，V 显示 / 隐藏）
+  拖动蓝框 = 平移     拖动蓝框两边 = 缩放
+  在框外拖出一段 = 放大到这一段     单击 = 把视窗移到这里
 
 Cursor
   1 / 2 / 3 / 4  把 cursor 放到鼠标所在的时间点；直接拖动竖线也行
-  K              显示 / 隐藏 cursor
+  ⇧ + 单击绘图区   把 cursor 拉到当前视野里（Bring Cursors）
+  0 或 K          显示 / 隐藏 cursor
   ⇧⌘C            复制读数（时间、数值、Δt、ΔY、区间 mean/min/max/峰峰值）
 
 Tag
@@ -200,6 +213,22 @@ class AbfData:
                 levels.append((b, mn, mx))
         return levels
 
+    def full_range(self, ch):
+        """采集满量程（Clampfit 的 Full Scale）：int16 数据为 ADC 全量程，float 数据为整个文件的 min/max。"""
+        g, o = self.gain[ch], self.offset[ch]
+        if self.raw.dtype == np.int16:
+            a, b = -32768 * g + o, 32767 * g + o
+            return float(min(a, b)), float(max(a, b))
+        levels = self.pyramid(ch)
+        if levels:
+            _, mn, mx = levels[-1]
+            return float(mn.min()) * g + o, float(mx.max()) * g + o
+        s = self.stats(ch, 0, self.npts)
+        return (s[1], s[2]) if s else (-1.0, 1.0)
+
+    def ready(self, ch):
+        return ch in self._pyr
+
     def pyramid(self, ch):
         with self._pyr_lock:
             if ch not in self._pyr:
@@ -268,59 +297,317 @@ class AbfData:
 
 
 # ======================================================== 可拖动坐标轴
-class DragAxis(pg.AxisItem):
-    """左键拖动坐标轴：橡皮筋式拉伸 scale（抓住的值跟随鼠标，远端固定）；
-    Shift+拖动：平移；双击：该轴自动缩放；右键拖动保留 pyqtgraph 默认行为。"""
+_MAGNIFIER = None
 
-    autoscale_requested = None  # 由 FileView 注入回调: fn(axis_index, viewbox)
+
+def magnifier_cursor():
+    """坐标轴上的放大镜光标（Clampfit 在坐标轴区域也是放大镜）。"""
+    global _MAGNIFIER
+    if _MAGNIFIER is None:
+        pm = QtGui.QPixmap(24, 24)
+        pm.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        for color, w in (("white", 4.5), ("black", 2.0)):
+            p.setPen(QtGui.QPen(QtGui.QColor(color), w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawEllipse(QtCore.QRectF(2.5, 2.5, 12, 12))
+            p.drawLine(QtCore.QPointF(13, 13), QtCore.QPointF(21, 21))
+        p.end()
+        _MAGNIFIER = QtGui.QCursor(pm, 8, 8)
+    return _MAGNIFIER
+
+
+class AxisButton(pg.GraphicsObject):
+    """坐标轴栏里的小三角按钮（Clampfit 式）：Y 轴 ▲▼ 以中间为准放大 / 缩小，X 轴 ◀▶ 以左端为准。"""
+
+    SIZE = (11, 9)
+    POLYS = {"up": [(0, 9), (5.5, 0), (11, 9)], "down": [(0, 0), (5.5, 9), (11, 0)],
+             "left": [(9, 0), (0, 5.5), (9, 11)], "right": [(0, 0), (9, 5.5), (0, 11)]}
+
+    def __init__(self, direction, tip, callback, parent):
+        super().__init__(parent)
+        self._poly = QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in self.POLYS[direction]])
+        self._cb = callback
+        self._hover = False
+        self.setToolTip(tip)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.setZValue(10)
+
+    def boundingRect(self):
+        return QtCore.QRectF(-2, -2, 15, 15)
+
+    def paint(self, p, *args):
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor("#2f6fd0" if self._hover else "#8a93a3"))
+        p.drawPolygon(self._poly)
+
+    def hoverEvent(self, ev):
+        self._hover = not ev.isExit()
+        self.update()
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            ev.accept()
+            self._cb()
+
+    def mouseDragEvent(self, ev):
+        ev.accept()  # 别让按钮上的拖动变成坐标轴框选
+
+
+class DragAxis(pg.AxisItem):
+    """Clampfit 式坐标轴：鼠标变放大镜，左键沿轴拖出一段 → 该轴缩放到这一段（拖动时图上显示选区带）；
+    双击：设置该轴范围；右键：菜单；⇧+拖动：平移；⌥+拖动：橡皮筋拉伸；滚轮：只缩放该轴。"""
+
+    # 由 FileView 注入的回调
+    double_clicked = None   # fn(ax, viewbox)
+    select_changed = None   # fn(ax, viewbox, lo, hi, finished, valid)
+    menu_requested = None   # fn(ax, viewbox, screen_pos)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setCursor(magnifier_cursor())
+        self._buttons = []
+
+    def add_button(self, direction, tip, callback):
+        self._buttons.append(AxisButton(direction, tip, callback, self))
+        self._place_buttons()
+
+    def set_buttons_visible(self, on):
+        for b in self._buttons:
+            b.setVisible(on)
+
+    def resizeEvent(self, ev=None):
+        super().resizeEvent(ev)
+        self._place_buttons()
+
+    def _place_buttons(self):
+        buttons = getattr(self, "_buttons", ())  # 基类构造时就会触发 resizeEvent
+        r = self.mapRectFromParent(self.geometry())
+        n = len(buttons)
+        for i, b in enumerate(buttons):
+            if self._ax() == 1:   # Y 轴：坐标轴栏左下角，上下排
+                b.setPos(r.left() + 3, r.bottom() - 13 * (n - i) - 1)
+            else:                 # X 轴：在坐标轴左端外侧（Y 轴栏下面的角上），左右排
+                b.setPos(r.left() - 15 * (n - i) - 4, r.top() + 6)
+
+    def _ax(self):
+        return 0 if self.orientation in ("bottom", "top") else 1
+
+    def shape(self):
+        # 开了 grid 时 boundingRect 覆盖整个绘图区；鼠标命中只算坐标轴本身，
+        # 否则绘图区里的拖动 / 双击都会被坐标轴截走
+        path = QtGui.QPainterPath()
+        path.addRect(self.mapRectFromParent(self.geometry()))
+        return path
+
+    def _in_view(self, vb, scene_pos):
+        return vb.sceneBoundingRect().contains(scene_pos)
 
     def _frac(self, vb, scene_pos):
         r = vb.sceneBoundingRect()
-        if self.orientation in ("bottom", "top"):
+        if self._ax() == 0:
             return (scene_pos.x() - r.left()) / max(r.width(), 1)
         return (r.bottom() - scene_pos.y()) / max(r.height(), 1)
 
     def mouseDragEvent(self, ev):
         vb = self.linkedView()
-        if vb is None or ev.button() != QtCore.Qt.LeftButton:
+        if vb is None or self._in_view(vb, ev.buttonDownScenePos()):
+            ev.ignore()
+            return
+        if ev.button() != QtCore.Qt.LeftButton:
             return super().mouseDragEvent(ev)
         ev.accept()
-        ax = 0 if self.orientation in ("bottom", "top") else 1
+        ax = self._ax()
         if ev.isStart():
             lo, hi = vb.viewRange()[ax]
-            f0 = self._frac(vb, ev.buttonDownScenePos())
-            self._d = dict(lo=lo, hi=hi, f0=f0, v0=lo + f0 * (hi - lo),
+            f0 = float(np.clip(self._frac(vb, ev.buttonDownScenePos()), 0, 1))
+            mods = ev.modifiers()
+            mode = ("pan" if mods & QtCore.Qt.ShiftModifier else
+                    "stretch" if mods & QtCore.Qt.AltModifier else "select")
+            self._d = dict(mode=mode, lo=lo, hi=hi, f0=f0, v0=lo + f0 * (hi - lo),
                            fa=0.0 if f0 > 0.5 else 1.0, a=lo if f0 > 0.5 else hi)
         d = getattr(self, "_d", None)
         if d is None:
             return
         f = self._frac(vb, ev.scenePos())
-        if ev.modifiers() & QtCore.Qt.ShiftModifier:
-            shift = (f - d["f0"]) * (d["hi"] - d["lo"])
-            lo, hi = d["lo"] - shift, d["hi"] - shift
+        if d["mode"] == "select":
+            f = float(np.clip(f, 0, 1))
+            v = d["lo"] + f * (d["hi"] - d["lo"])
+            p0, p1 = ev.buttonDownScenePos(), ev.scenePos()
+            px = abs(p1.x() - p0.x()) if ax == 0 else abs(p1.y() - p0.y())
+            if self.select_changed:
+                self.select_changed(ax, vb, min(d["v0"], v), max(d["v0"], v), ev.isFinish(), px >= 4)
         else:
-            sgn = 1.0 if d["f0"] >= d["fa"] else -1.0
-            dist = (f - d["fa"]) * sgn
-            dist = max(dist, 0.02)
-            span = (d["v0"] - d["a"]) / (dist * sgn)
-            lo = d["a"] - d["fa"] * span
-            hi = lo + span
-        if ax == 0:
-            vb.setXRange(lo, hi, padding=0)
-        else:
-            vb.setYRange(lo, hi, padding=0)
+            if d["mode"] == "pan":
+                shift = (f - d["f0"]) * (d["hi"] - d["lo"])
+                lo, hi = d["lo"] - shift, d["hi"] - shift
+            else:
+                sgn = 1.0 if d["f0"] >= d["fa"] else -1.0
+                dist = (f - d["fa"]) * sgn
+                dist = max(dist, 0.02)
+                span = (d["v0"] - d["a"]) / (dist * sgn)
+                lo = d["a"] - d["fa"] * span
+                hi = lo + span
+            if ax == 0:
+                vb.setXRange(lo, hi, padding=0)
+            else:
+                vb.setYRange(lo, hi, padding=0)
         if ev.isFinish():
             self._d = None
 
     def mouseClickEvent(self, ev):
-        if ev.double() and ev.button() == QtCore.Qt.LeftButton and self.autoscale_requested:
+        vb = self.linkedView()
+        if vb is None or self._in_view(vb, ev.scenePos()):
+            ev.ignore()
+            return
+        if ev.double() and ev.button() == QtCore.Qt.LeftButton and self.double_clicked:
             ev.accept()
-            self.autoscale_requested(0 if self.orientation in ("bottom", "top") else 1, self.linkedView())
+            self.double_clicked(self._ax(), vb)
+            return
+        if ev.button() == QtCore.Qt.RightButton and self.menu_requested:
+            ev.accept()
+            self.menu_requested(self._ax(), vb, ev.screenPos().toPoint())
             return
         super().mouseClickEvent(ev)
 
 
+class DataBox(pg.ViewBox):
+    """绘图区：⌘/Ctrl + 拖动 = 区域缩放（Clampfit 的 Zoom Area）；⇧ + 单击 = 把 cursor 拉到视野内；
+    右键 = 中文菜单。其他拖动按当前鼠标模式（平移 / 框选）。"""
+
+    shift_clicked = None   # fn()
+    menu_requested = None  # fn(viewbox, screen_pos)
+
+    def mouseDragEvent(self, ev, axis=None):
+        if ev.isStart():
+            self._area = (axis is None and ev.button() == QtCore.Qt.LeftButton and
+                          bool(ev.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier)))
+        if getattr(self, "_area", False):
+            mode = self.state["mouseMode"]
+            self.state["mouseMode"] = pg.ViewBox.RectMode
+            try:
+                super().mouseDragEvent(ev, axis)
+            finally:
+                self.state["mouseMode"] = mode
+            if ev.isFinish():
+                self._area = False
+            return
+        super().mouseDragEvent(ev, axis)
+
+    def showAxRect(self, ax, **kwargs):
+        # 框选缩放：严格缩放到框住的范围（pyqtgraph 默认会再留一点边）
+        self.setRange(ax.normalized(), padding=0)
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == QtCore.Qt.RightButton and self.menu_requested:
+            ev.accept()
+            self.menu_requested(self, ev.screenPos().toPoint())
+            return
+        if (ev.button() == QtCore.Qt.LeftButton and ev.modifiers() & QtCore.Qt.ShiftModifier
+                and self.shift_clicked):
+            ev.accept()
+            self.shift_clicked()
+            return
+        super().mouseClickEvent(ev)
+
+
+# ============================================================ 缩略图
+class OverviewBox(pg.ViewBox):
+    """缩略图的 ViewBox：单击 = 把视窗移到这里；拖出一段 = 放大到这一段。
+    视窗框（LinearRegionItem）本身的拖动由框自己处理。"""
+
+    def __init__(self, on_click, on_select):
+        super().__init__(enableMenu=False)
+        self.setMouseEnabled(False, False)
+        self._on_click, self._on_select = on_click, on_select
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            ev.accept()
+            self._on_click(self.mapSceneToView(ev.scenePos()).x())
+        else:
+            ev.ignore()
+
+    def mouseDragEvent(self, ev, axis=None):
+        if ev.button() != QtCore.Qt.LeftButton:
+            ev.ignore()
+            return
+        ev.accept()
+        a = self.mapSceneToView(ev.buttonDownScenePos()).x()
+        b = self.mapSceneToView(ev.scenePos()).x()
+        self._on_select(min(a, b), max(a, b), ev.isFinish())
+
+    def wheelEvent(self, ev, axis=None):
+        ev.ignore()
+
+
+class ViewRegion(pg.LinearRegionItem):
+    """缩略图上的视窗框：拖框 = 平移；在两边 EDGE_PX 像素内按下 = 拖这一边（缩放）。
+    自己判断边缘，不依赖 pyqtgraph 按 hover 选中哪根线，抓边更稳、范围也更宽。"""
+
+    EDGE_PX = 6
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._edge = None
+        self.setCursor(QtCore.Qt.OpenHandCursor)
+        for ln in self.lines:
+            ln.setZValue(1)
+            ln.setCursor(QtCore.Qt.SizeHorCursor)
+
+    def mouseDragEvent(self, ev):
+        if ev.button() != QtCore.Qt.LeftButton:
+            return
+        vb = self.getViewBox()
+        px = vb.viewPixelSize()[0] if vb is not None else 0.0
+        if ev.isStart():
+            self._edge = None
+            x = ev.buttonDownPos().x()
+            lo, hi = self.getRegion()
+            d0, d1 = abs(x - lo), abs(x - hi)
+            if px > 0 and min(d0, d1) <= self.EDGE_PX * px:
+                self._edge = 0 if d0 < d1 else 1
+        if self._edge is None:
+            return super().mouseDragEvent(ev)
+        ev.accept()
+        x = ev.pos().x()
+        lo, hi = self.getRegion()
+        if self._edge == 0:
+            lo = min(x, hi - px)
+        else:
+            hi = max(x, lo + px)
+        self.setRegion((lo, hi))
+        if ev.isFinish():
+            self._edge = None
+            self.sigRegionChangeFinished.emit(self)
+
+
 # ============================================================ 单个文件视图
+def view_step(fn):
+    """键盘 / 按钮 / 坐标轴框选这类一次性的视图变化：每次单独算一步缩放历史。"""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if self._action_depth or self._restoring:
+            return fn(self, *args, **kwargs)
+        before = self._checkpoint()
+        self._action_depth += 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._action_depth -= 1
+            if self._redraw_timer.isActive():  # Y 跟随的适配也算在这一步里
+                self._redraw_timer.stop()
+                self._redraw_curves()
+            self._settle_timer.stop()
+            self._stable_view = self._view_tuple()
+            if self._stable_view == before and self._hist and self._hist[-1] == before:
+                self._hist.pop()
+            self._update_hist_actions()
+    return wrapper
+
+
 class FileView(QtWidgets.QWidget):
     status = QtCore.Signal(str, int)
 
@@ -335,10 +622,22 @@ class FileView(QtWidgets.QWidget):
         self.show_cmd = st.get("show_cmd", False)
         self.cursors_on = st.get("cursors_on", True)
         self.rect_mode = st.get("rect_mode", False)
+        self.y_follow = st.get("y_follow", False)
+        self.show_overview = st.get("show_overview", True)
         self.cursor_pos = dict(st.get("cursor_pos", {}))
         self.mouse_x = None
+        self._last_pair = (1, 2)
         self._syncing = False
+        self._ov_syncing = False
         self._current_tag = None
+        # 缩放历史：一串连续的范围变化（拖动、滚轮）算一步，记录变化之前的视图
+        self._hist, self._redo = [], []
+        self._stable_view = None
+        self._restoring = False
+        self._bands = {}  # viewbox -> (plot, x 选区带, y 选区带)
+        self._action_depth = 0
+        self._settle_timer = QtCore.QTimer(self, singleShot=True, interval=400)
+        self._settle_timer.timeout.connect(self._settle_view)
         self.names = [("".join(c for c in str(n) if c.isprintable()).strip() or f"IN {i}")
                       for i, n in enumerate(self.abf.adcNames)]
         self.disp = {}  # ch -> (x, y) 当前 sweep 显示数组
@@ -362,7 +661,7 @@ class FileView(QtWidgets.QWidget):
                 p.setYRange(*r, padding=0)
         else:
             self.fit_x()
-            QtCore.QTimer.singleShot(0, self.fit_y)
+            QtCore.QTimer.singleShot(0, self._initial_fit_y)
         if same_shape and st.get("splitter"):
             self.plot_split.setSizes(st["splitter"])
         else:
@@ -375,6 +674,7 @@ class FileView(QtWidgets.QWidget):
     def state(self):
         return dict(continuous=self.continuous, overlay=self.overlay, show_cmd=self.show_cmd,
                     cursors_on=self.cursors_on, rect_mode=self.rect_mode, cursor_pos=dict(self.cursor_pos),
+                    y_follow=self.y_follow, show_overview=self.show_overview,
                     x_range=tuple(self.plots[0].vb.viewRange()[0]),
                     y_ranges=[tuple(p.vb.viewRange()[1]) for p in self.plots],
                     splitter=self.plot_split.sizes(), shape=self._shape())
@@ -383,9 +683,14 @@ class FileView(QtWidgets.QWidget):
     def _make_plot(self, color=None):
         axes = {"left": DragAxis("left"), "bottom": DragAxis("bottom")}
         for a in axes.values():
-            a.autoscale_requested = self._axis_autoscale
+            a.double_clicked = self._axis_range_dialog
+            a.select_changed = self._axis_select
+            a.menu_requested = self._axis_menu
             a.enableAutoSIPrefix(False)
-        w = pg.PlotWidget(axisItems=axes)
+        vb = DataBox()
+        vb.shift_clicked = self.bring_cursors
+        vb.menu_requested = self._data_menu
+        w = pg.PlotWidget(viewBox=vb, axisItems=axes)
         w.setBackground("w")
         p = w.getPlotItem()
         p.showGrid(x=True, y=True, alpha=0.15)
@@ -393,8 +698,23 @@ class FileView(QtWidgets.QWidget):
         p.vb.disableAutoRange()
         p.vb.setMouseMode(pg.ViewBox.RectMode if self.rect_mode else pg.ViewBox.PanMode)
         p.getAxis("left").setWidth(AXIS_WIDTH)
+        p.getAxis("left").add_button("up", "Y 放大 ×2（以中间为准）", lambda: self.zoom_y(0.5, vb))
+        p.getAxis("left").add_button("down", "Y 缩小 ×2（以中间为准）", lambda: self.zoom_y(2.0, vb))
+        p.getAxis("bottom").add_button("left", "X 缩小 ×2（左端不动）", lambda: self.zoom_x(2.0))
+        p.getAxis("bottom").add_button("right", "X 放大 ×2（左端不动）", lambda: self.zoom_x(0.5))
         w.setFocusPolicy(QtCore.Qt.NoFocus)
         w.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
+        # 坐标轴框选时显示的半透明选区带
+        bands = []
+        for orient in ("vertical", "horizontal"):
+            b = pg.LinearRegionItem(orientation=orient, movable=False, brush=pg.mkBrush(52, 120, 220, 45),
+                                    pen=pg.mkPen(52, 120, 220, 160))
+            b.setZValue(25)
+            b.setVisible(False)
+            p.addItem(b, ignoreBounds=True)
+            bands.append(b)
+        self._bands[p.vb] = (p, bands[0], bands[1])
+        p.vb.sigRangeChanged.connect(lambda *_: self._view_changed())
         return w, p
 
     def _build_ui(self):
@@ -438,9 +758,17 @@ class FileView(QtWidgets.QWidget):
             self.plot_split.setStretchFactor(i, 3)
         self.plot_split.setStretchFactor(d.nch, 1)
         cw.setVisible(self.show_cmd)
-        hsplit.addWidget(self.plot_split)
 
-        self.plots[0].vb.sigXRangeChanged.connect(lambda *_: self._schedule())
+        left = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(2)
+        ll.addWidget(self._build_toolbar())
+        ll.addWidget(self.plot_split, 1)
+        ll.addWidget(self._build_overview())
+        hsplit.addWidget(left)
+
+        self.plots[0].vb.sigXRangeChanged.connect(lambda *_: (self._schedule(), self._sync_overview_region()))
         self.plots[0].vb.sigResized.connect(lambda *_: self._schedule())
         self.plots[0].vb.sigRangeChanged.connect(lambda *_: (self._update_delta_labels(), self._sync_range_fields()))
         for p in self.plots[1:]:
@@ -451,6 +779,79 @@ class FileView(QtWidgets.QWidget):
         hsplit.setStretchFactor(1, 0)
         hsplit.setSizes([1000, 370])
         self._update_x_axes()
+
+    def _build_toolbar(self):
+        tb = QtWidgets.QToolBar()
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        tb.setFocusPolicy(QtCore.Qt.NoFocus)
+        tb.setStyleSheet("QToolBar { border: none; spacing: 1px; padding: 1px 4px; }"
+                         "QToolButton { padding: 2px 7px; }")
+
+        def act(text, tip, fn, checked=None):
+            a = QtGui.QAction(text, self)
+            a.setToolTip(tip)
+            if checked is None:
+                a.triggered.connect(lambda *_: fn())
+            else:
+                a.setCheckable(True)
+                a.setChecked(checked)
+                a.toggled.connect(fn)
+            tb.addAction(a)
+            return a
+
+        self.act_undo = act("↶ 上一视图", "撤销缩放 / 平移，回到上一个视图（⌘Z 或 ⌫）", self.undo_view)
+        self.act_redo = act("↷", "重做（⇧⌘Z）", self.redo_view)
+        tb.addSeparator()
+        act("满量程", "Full Scale All Axes：X 全程 + Y 采集满量程（⇧A）", self.full_scale_all)
+        act("X 全程", "Full Scale X Axis：X 轴显示整个 sweep / 整个文件（X）", self.fit_x)
+        act("Y 自动", "Auto Scale All Y Axes：可见数据占满 Y 轴的 90%（Y）", self.fit_y)
+        act("全局适配", "X 全程 + 全部 Y 自动（A）", self.auto_all)
+        tb.addSeparator()
+        act("X ＋", "X 放大 ×2（↑）", lambda: self.zoom_x(0.5))
+        act("X －", "X 缩小 ×2（↓）", lambda: self.zoom_x(2.0))
+        act("Y ＋", "Y 放大 ×2（⇧↑）", lambda: self.zoom_y(0.5))
+        act("Y －", "Y 缩小 ×2（⇧↓）", lambda: self.zoom_y(2.0))
+        act("Cursor 之间", "Zoom Between Cursors：X 缩放到最近用过的一对 cursor 之间（B）", self.zoom_between_cursors)
+        tb.addSeparator()
+        self.act_follow = act("Y 跟随", "翻 sweep / 平移 / 缩放 X 时自动适配 Y（F）", self._set_y_follow, self.y_follow)
+        self.act_rect = act("框选缩放", "绘图区里左键拖动：框选缩放 ↔ 平移（Z）", self._set_rect, self.rect_mode)
+        self.act_overview = act("缩略图", "显示 / 隐藏底部缩略图（V）", self._set_overview, self.show_overview)
+        self._update_hist_actions()
+        return tb
+
+    def _build_overview(self):
+        self.ov_box = OverviewBox(self._overview_click, self._overview_select)
+        w = pg.PlotWidget(viewBox=self.ov_box)
+        w.setBackground("#f3f5f8")
+        w.setFixedHeight(66)
+        w.setFocusPolicy(QtCore.Qt.NoFocus)
+        w.setToolTip("缩略图：拖动蓝框 = 平移，拖动蓝框两边 = 缩放，\n"
+                     "在框外拖出一段 = 放大到这段，单击 = 把视窗移到这里")
+        p = self.ov_plot = w.getPlotItem()
+        p.hideButtons()
+        p.setMenuEnabled(False)
+        p.hideAxis("bottom")
+        ax = p.getAxis("left")
+        ax.setWidth(AXIS_WIDTH)
+        ax.setStyle(showValues=False, tickLength=0)
+        ax.setPen(pg.mkPen("#c8ccd2"))
+        ax.setLabel("缩略图")
+        self.ov_curve = pg.PlotCurveItem(pen=pg.mkPen("#6b7a90", width=1))
+        self.ov_curve.setZValue(-1)
+        p.addItem(self.ov_curve)
+        self.ov_region = ViewRegion(
+            brush=pg.mkBrush(31, 78, 156, 45), hoverBrush=pg.mkBrush(31, 78, 156, 75),
+            pen=pg.mkPen("#1f4e9c", width=2), hoverPen=pg.mkPen("#e67e22", width=3), swapMode="block")
+        self.ov_region.sigRegionChanged.connect(self._overview_region_changed)
+        # 松开鼠标时 pyqtgraph 最后挪一次框却只发 Finished 信号，不接的话主视图会差一截
+        self.ov_region.sigRegionChangeFinished.connect(self._overview_region_changed)
+        p.addItem(self.ov_region, ignoreBounds=True)
+        self._ov_timer = QtCore.QTimer(self, singleShot=True, interval=50)
+        self._ov_timer.timeout.connect(self._refresh_overview)
+        self.ov_box.sigResized.connect(lambda *_: self._ov_timer.start())
+        self.ov_widget = w
+        w.setVisible(self.show_overview)
+        return w
 
     def _build_panel(self):
         a, d = self.abf, self.data
@@ -576,6 +977,7 @@ class FileView(QtWidgets.QWidget):
         last = vis[-1] if vis else None
         for p in allp:
             ax = p.getAxis("bottom")
+            ax.set_buttons_visible(p is last)
             if p is last:
                 ax.setStyle(showValues=True)
                 ax.setHeight(None)
@@ -589,6 +991,8 @@ class FileView(QtWidgets.QWidget):
         for w, cb in zip(self.plot_widgets, self.ch_checks):
             w.setVisible(cb.isChecked())
         self._update_x_axes()
+        self._redraw_curves()
+        self._refresh_overview()
         self._update_readout()
 
     # ------------------------------------------------------------ 数据区间
@@ -620,6 +1024,7 @@ class FileView(QtWidgets.QWidget):
         self._redraw_curves()
         self._draw_tags()
         self._update_title()
+        self._refresh_overview()
         self._schedule_readout()
 
     def _redraw_curves(self):
@@ -686,6 +1091,13 @@ class FileView(QtWidgets.QWidget):
                 else:
                     cc.setData([], [])
 
+        if self.y_follow:
+            for ch in range(d.nch):
+                if self.ch_checks[ch].isChecked():
+                    self._fit_plot_y(ch)
+            if self.show_cmd:
+                self._fit_cmd_y()
+
     def _update_title(self):
         d = self.data
         name = os.path.basename(d.path)
@@ -725,6 +1137,9 @@ class FileView(QtWidgets.QWidget):
                 ln.setZValue(5)
                 p.addItem(ln)
                 self.tag_items.append((p, ln))
+            ln = pg.InfiniteLine(pos=x, angle=90, movable=False, pen=pg.mkPen("#8e44ad", width=1))
+            self.ov_plot.addItem(ln, ignoreBounds=True)
+            self.tag_items.append((self.ov_plot, ln))
 
     # ------------------------------------------------------------ cursor
     def _init_cursors(self):
@@ -772,6 +1187,7 @@ class FileView(QtWidgets.QWidget):
         self._syncing = True
         x = line.value()
         self.cursor_pos[k] = x
+        self._last_pair = (1, 2) if k <= 2 else (3, 4)
         for ln in self.cursor_lines[k]:
             if ln is not line:
                 ln.setValue(x)
@@ -779,16 +1195,20 @@ class FileView(QtWidgets.QWidget):
         self._update_delta_labels()
         self._schedule_readout()
 
+    def _set_cursor(self, k, x):
+        self.cursor_pos[k] = x
+        self._last_pair = (1, 2) if k <= 2 else (3, 4)
+        self._syncing = True
+        for ln in self.cursor_lines[k]:
+            ln.setValue(x)
+        self._syncing = False
+
     def place_cursor(self, k):
         x = self.mouse_x
         if x is None:
             x0, x1 = self.plots[0].vb.viewRange()[0]
             x = (x0 + x1) / 2
-        self.cursor_pos[k] = x
-        self._syncing = True
-        for ln in self.cursor_lines[k]:
-            ln.setValue(x)
-        self._syncing = False
+        self._set_cursor(k, x)
         self.cursors_on = True
         self._refresh_cursor_visibility()
 
@@ -864,6 +1284,7 @@ class FileView(QtWidgets.QWidget):
         self.status.emit("Cursor 读数已复制", 2000)
 
     # ------------------------------------------------------------ 操作
+    @view_step
     def set_sweep(self, s):
         d = self.data
         s = int(np.clip(s, 0, d.sweep_count - 1))
@@ -877,6 +1298,7 @@ class FileView(QtWidgets.QWidget):
         self.sweep_spin.setValue(s + 1)
         self.sweep_spin.blockSignals(False)
 
+    @view_step
     def step(self, k):
         if self.continuous:
             x0, x1 = self.plots[0].vb.viewRange()[0]
@@ -891,6 +1313,7 @@ class FileView(QtWidgets.QWidget):
     def last_sweep(self):
         self.set_sweep(self.data.sweep_count - 1)
 
+    @view_step
     def _set_continuous(self, on):
         d = self.data
         self.continuous = on
@@ -929,22 +1352,337 @@ class FileView(QtWidgets.QWidget):
             cb.toggle()
 
     def toggle_rect(self):
-        self.rect_mode = not self.rect_mode
+        self.act_rect.toggle()
+
+    def _set_rect(self, on):
+        self.rect_mode = on
         for p in self.plots + [self.cmd_plot]:
-            p.vb.setMouseMode(pg.ViewBox.RectMode if self.rect_mode else pg.ViewBox.PanMode)
-        self.status.emit("框选缩放模式" if self.rect_mode else "拖动平移模式", 2000)
+            p.vb.setMouseMode(pg.ViewBox.RectMode if on else pg.ViewBox.PanMode)
+        self.status.emit("绘图区拖动 = 框选缩放" if on else "绘图区拖动 = 平移", 2000)
 
-    def zoom_x(self, f):
+    def toggle_follow(self):
+        self.act_follow.toggle()
+
+    def _set_y_follow(self, on):
+        self.y_follow = on
+        if on:
+            self.fit_y()
+        self.status.emit("Y 跟随：开（翻 sweep / 平移时自动适配 Y）" if on else "Y 跟随：关", 2000)
+
+    def toggle_overview(self):
+        self.act_overview.toggle()
+
+    def _set_overview(self, on):
+        self.show_overview = on
+        self.ov_widget.setVisible(on)
+        if on:
+            self._refresh_overview()
+
+    # ------------------------------------------------------------ 缩略图
+    def _overview_channel(self):
+        for ch, cb in enumerate(self.ch_checks):
+            if cb.isChecked():
+                return ch
+        return 0
+
+    def _refresh_overview(self):
+        if not self.show_overview:
+            return
+        d = self.data
+        ch = self._overview_channel()
+        lo, hi = (float(v) for v in self._x_extent())
+        s0, n, xoff = self._segments()[0]
+        width = max(int(self.ov_box.width()), 200)
+        if n > 3_000_000 and not d.ready(ch):
+            # 金字塔还没建好：先用抽样凑一个大概的样子，过一会儿再刷新
+            step = max(1, n // (2 * width))
+            idx = np.arange(s0, s0 + n, step)
+            r = (idx - s0) / d.fs + xoff, d.scale(ch, d.raw[idx, ch])
+            self._ov_timer.start(300)
+        else:
+            r = d.envelope(ch, s0, n, xoff, lo, hi, width)
+        if r is None or not len(r[1]):
+            self.ov_curve.setData([], [])
+        else:
+            self.ov_curve.setData(r[0], r[1], skipFiniteCheck=True)
+            y = np.asarray(r[1])
+            if np.isfinite(y).any():
+                y0, y1 = float(np.nanmin(y)), float(np.nanmax(y))
+                pad = (y1 - y0) * 0.08 or 1.0
+                self.ov_box.setYRange(y0 - pad, y1 + pad, padding=0)
+        self.ov_box.setXRange(lo, hi, padding=0.005)
+        self._sync_overview_region()
+
+    def _sync_overview_region(self):
+        if not hasattr(self, "ov_region") or self._ov_syncing:
+            return
         x0, x1 = self.plots[0].vb.viewRange()[0]
-        c, h = (x0 + x1) / 2, (x1 - x0) / 2 * f
-        self.plots[0].setXRange(c - h, c + h, padding=0)
+        self._ov_syncing = True
+        self.ov_region.setRegion((x0, x1))
+        self._ov_syncing = False
 
-    def zoom_y(self, f):
-        for p in self.plots:
-            y0, y1 = p.vb.viewRange()[1]
+    def _overview_region_changed(self):
+        if self._ov_syncing:
+            return
+        a, b = self.ov_region.getRegion()
+        if b > a:
+            self._ov_syncing = True
+            self.plots[0].setXRange(float(a), float(b), padding=0)
+            self._ov_syncing = False
+
+    @view_step
+    def _overview_click(self, x):
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        if x0 <= x <= x1:
+            return
+        w = x1 - x0
+        self.plots[0].setXRange(x - w / 2, x + w / 2, padding=0)
+
+    def _overview_select(self, a, b, finished):
+        lo, hi = self.ov_box.viewRange()[0]
+        enough = (b - a) / max(hi - lo, 1e-12) * self.ov_box.width() >= 3
+        if not finished:
+            if enough:
+                self._ov_syncing = True
+                self.ov_region.setRegion((a, b))
+                self._ov_syncing = False
+            return
+        if enough:
+            self.set_axis_range(0, self.plots[0].vb, a, b)
+        self._sync_overview_region()
+
+    # ------------------------------------------------------------ 坐标轴框选 / 菜单
+    def _axis_select(self, ax, vb, lo, hi, finished, valid):
+        if ax == 0:
+            bands = [self._bands[p.vb][1] for p in self._visible_plot_items()]
+        else:
+            bands = [self._bands[vb][2]]
+        for b in bands:
+            b.setRegion((lo, hi))
+            b.setVisible(valid and not finished)
+        if finished and valid and hi > lo:
+            self.set_axis_range(ax, vb, lo, hi)
+
+    def _axis_menu(self, ax, vb, pos):
+        m = QtWidgets.QMenu(self)
+        if ax == 0:
+            m.addAction("X 全程 (Full Scale)", self.fit_x)
+            m.addAction("放大 ×2", lambda: self.zoom_x(0.5))
+            m.addAction("缩小 ×2", lambda: self.zoom_x(2.0))
+            m.addAction("缩放到 cursor 之间", self.zoom_between_cursors)
+            m.addSeparator()
+            m.addAction("设置 X 轴范围…（双击坐标轴）", lambda: self._axis_range_dialog(ax, vb))
+            if self.data.sweep_count > 1:
+                m.addSeparator()
+                a = m.addAction("连续显示 (Continuous)", lambda: self.toggle("cont"))
+                a.setCheckable(True)
+                a.setChecked(self.continuous)
+        else:
+            m.addAction("自动缩放 (Auto Scale)", lambda: self._axis_autoscale(ax, vb))
+            m.addAction("满量程 (Full Scale)", lambda: self.full_scale_y(vb))
+            m.addAction("放大 ×2", lambda: self.zoom_y(0.5, vb))
+            m.addAction("缩小 ×2", lambda: self.zoom_y(2.0, vb))
+            m.addSeparator()
+            m.addAction("设置 Y 轴范围…（双击坐标轴）", lambda: self._axis_range_dialog(ax, vb))
+        m.addSeparator()
+        a = m.addAction("上一视图（⌘Z）", self.undo_view)
+        a.setEnabled(bool(self._hist))
+        m.exec(pos)
+
+    def _data_menu(self, vb, pos):
+        """绘图区右键菜单（对应 Clampfit 的 Data Area Popup Menu）。"""
+        m = QtWidgets.QMenu(self)
+        m.addAction("全部 Y 自动 (Auto Scale All Y Axes)", self.fit_y)
+        m.addAction("全部满量程 (Full Scale All Axes)", self.full_scale_all)
+        m.addAction("X 全程 (Full Scale X Axis)", self.fit_x)
+        m.addAction("全局适配（A）", self.auto_all)
+        m.addAction("缩放到 cursor 之间", self.zoom_between_cursors)
+        a = m.addAction("区域缩放：⌘ + 拖动")
+        a.setEnabled(False)
+        m.addSeparator()
+        if self.data.sweep_count > 1:
+            m.addAction("上一个 sweep（,）", lambda: self.step(-1))
+            m.addAction("下一个 sweep（.）", lambda: self.step(+1))
+        m.addAction("把 cursor 拉到视野内（⇧ + 单击）", self.bring_cursors)
+        m.addSeparator()
+        a = m.addAction("上一视图（⌘Z）", self.undo_view)
+        a.setEnabled(bool(self._hist))
+        m.addAction("导出图片…", lambda: self._export(vb))
+        m.exec(pos)
+
+    def _export(self, vb):
+        scene = vb.scene()
+        if scene is not None:
+            scene.contextMenuItem = vb
+            scene.showExportDialog()
+
+    def _axis_range_dialog(self, ax, vb):
+        if ax == 0:
+            unit = "s"
+        elif vb is self.cmd_plot.vb:
+            unit = self.abf.dacUnits[0] if self.abf.dacUnits else ""
+        else:
+            unit = next(self.abf.adcUnits[ch] for ch, p in enumerate(self.plots) if p.vb is vb)
+        lo, hi = vb.viewRange()[ax]
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(f"{'X' if ax == 0 else 'Y'} 轴范围")
+        form = QtWidgets.QFormLayout(dlg)
+        e_lo, e_hi = QtWidgets.QLineEdit(f"{lo:.6g}"), QtWidgets.QLineEdit(f"{hi:.6g}")
+        for e in (e_lo, e_hi):
+            e.setValidator(QtGui.QDoubleValidator())
+        form.addRow(f"最小 ({unit})", e_lo)
+        form.addRow(f"最大 ({unit})", e_hi)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        try:
+            a, b = float(e_lo.text()), float(e_hi.text())
+        except ValueError:
+            return
+        if b > a:
+            self.set_axis_range(ax, vb, a, b)
+
+    @view_step
+    def set_axis_range(self, ax, vb, lo, hi):
+        if ax == 0:
+            self.plots[0].setXRange(float(lo), float(hi), padding=0)
+        else:
+            vb.setYRange(float(lo), float(hi), padding=0)
+
+    # ------------------------------------------------------------ 缩放历史
+    def _view_tuple(self):
+        return (tuple(self.plots[0].vb.viewRange()[0]),
+                tuple(tuple(p.vb.viewRange()[1]) for p in self.plots + [self.cmd_plot]))
+
+    def _view_changed(self):
+        if self._restoring:
+            return
+        if not self._settle_timer.isActive() and self._stable_view is not None:
+            if not self._hist or self._hist[-1] != self._stable_view:
+                self._hist.append(self._stable_view)
+                del self._hist[:-200]
+            self._redo.clear()
+            self._update_hist_actions()
+        self._settle_timer.start()
+
+    def _settle_view(self):
+        self._stable_view = self._view_tuple()
+
+    def _checkpoint(self):
+        """一次性操作之前：把当前视图记进历史，返回它。"""
+        self._settle_timer.stop()
+        cur = self._view_tuple()
+        if not self._hist or self._hist[-1] != cur:
+            self._hist.append(cur)
+            del self._hist[:-200]
+        self._stable_view = cur
+        return cur
+
+    def _initial_fit_y(self):
+        self.fit_y()
+        self._hist.clear()
+        self._update_hist_actions()
+
+    def _apply_view(self, v):
+        self._settle_timer.stop()
+        self._restoring = True
+        try:
+            (x0, x1), ys = v
+            self.plots[0].setXRange(x0, x1, padding=0)
+            for p, (y0, y1) in zip(self.plots + [self.cmd_plot], ys):
+                p.setYRange(y0, y1, padding=0)
+            self._redraw_timer.stop()
+            self._redraw_curves()  # Y 跟随在这里适配，算同一步
+        finally:
+            self._restoring = False
+        self._stable_view = self._view_tuple()
+        self._update_hist_actions()
+
+    def _update_hist_actions(self):
+        if hasattr(self, "act_undo"):
+            self.act_undo.setEnabled(bool(self._hist))
+            self.act_redo.setEnabled(bool(self._redo))
+
+    def undo_view(self):
+        cur = self._view_tuple()
+        while self._hist and self._hist[-1] == cur:
+            self._hist.pop()
+        if not self._hist:
+            self.status.emit("已经是最早的视图", 2000)
+            self._update_hist_actions()
+            return
+        self._redo.append(cur)
+        self._apply_view(self._hist.pop())
+
+    def redo_view(self):
+        cur = self._view_tuple()
+        while self._redo and self._redo[-1] == cur:
+            self._redo.pop()
+        if not self._redo:
+            self._update_hist_actions()
+            return
+        self._hist.append(cur)
+        self._apply_view(self._redo.pop())
+
+    @view_step
+    def zoom_x(self, f):
+        # 和 Clampfit 默认一样：左端不动
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        self.plots[0].setXRange(x0, x0 + (x1 - x0) * f, padding=0)
+
+    @view_step
+    def zoom_y(self, f, vb=None):
+        for v in ([vb] if vb is not None else [p.vb for p in self.plots]):
+            y0, y1 = v.viewRange()[1]
             c, h = (y0 + y1) / 2, (y1 - y0) / 2 * f
-            p.setYRange(c - h, c + h, padding=0)
+            v.setYRange(c - h, c + h, padding=0)
 
+    @view_step
+    def pan_y(self, k):
+        for p in self._visible_plot_items():
+            y0, y1 = p.vb.viewRange()[1]
+            d = (y1 - y0) * 0.25 * k
+            p.vb.setYRange(y0 + d, y1 + d, padding=0)
+
+    @view_step
+    def full_scale_y(self, vb):
+        if vb is self.cmd_plot.vb:
+            self._fit_cmd_y()
+            return
+        ch = next(ch for ch, p in enumerate(self.plots) if p.vb is vb)
+        vb.setYRange(*self.data.full_range(ch), padding=0)
+
+    @view_step
+    def full_scale_all(self):
+        self.fit_x()
+        for p in self.plots:
+            self.full_scale_y(p.vb)
+        if self.show_cmd:
+            self._fit_cmd_y()
+
+    @view_step
+    def zoom_between_cursors(self):
+        pairs = [self._last_pair] + [q for q in ((1, 2), (3, 4)) if q != self._last_pair]
+        for a, b in pairs:
+            pa, pb = self.cursor_pos.get(a), self.cursor_pos.get(b)
+            if pa is not None and pb is not None and pa != pb:
+                self.plots[0].setXRange(min(pa, pb), max(pa, pb), padding=0)
+                return
+        self.status.emit("需要先放好一对 cursor（1–2 或 3–4）", 2000)
+
+    def bring_cursors(self):
+        """Clampfit 的 Bring Cursors（⇧+单击绘图区）：把已放置的 cursor 均匀摆到当前视野里。"""
+        keys = [k for k in sorted(self.cursor_pos) if self.cursor_pos.get(k) is not None] or [1, 2]
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        for i, k in enumerate(keys):
+            self._set_cursor(k, x0 + (x1 - x0) * (i + 1) / (len(keys) + 1))
+        self.cursors_on = True
+        self._refresh_cursor_visibility()
+
+    @view_step
     def fit_x(self):
         self.plots[0].setXRange(*self._x_extent(), padding=0)
 
@@ -958,7 +1696,7 @@ class FileView(QtWidgets.QWidget):
         if y is None or not np.isfinite(y).any():
             return
         lo, hi = float(np.nanmin(y)), float(np.nanmax(y))
-        pad = (hi - lo) * 0.05 or 1.0
+        pad = (hi - lo) / 0.9 * 0.05 or 1.0  # 和 Clampfit 的 Auto Scale 一样：数据占 Y 轴 90%
         self.plots[ch].setYRange(lo - pad, hi + pad, padding=0)
 
     def _fit_cmd_y(self):
@@ -972,6 +1710,7 @@ class FileView(QtWidgets.QWidget):
         pad = (hi - lo) * 0.1 or 1.0
         self.cmd_plot.setYRange(lo - pad, hi + pad, padding=0)
 
+    @view_step
     def fit_y(self):
         self._redraw_curves()
         for ch in range(self.data.nch):
@@ -979,10 +1718,12 @@ class FileView(QtWidgets.QWidget):
         if self.show_cmd:
             self._fit_cmd_y()
 
+    @view_step
     def auto_all(self):
         self.fit_x()
         self.fit_y()
 
+    @view_step
     def _axis_autoscale(self, ax, vb):
         if ax == 0:
             self.fit_x()
@@ -995,6 +1736,7 @@ class FileView(QtWidgets.QWidget):
                 self._redraw_curves()
                 self._fit_plot_y(ch)
 
+    @view_step
     def apply_x_range(self):
         try:
             lo, hi = float(self.x_min.text()), float(self.x_max.text())
@@ -1004,6 +1746,7 @@ class FileView(QtWidgets.QWidget):
             self.plots[0].setXRange(lo, hi, padding=0)
         self.window().setFocus()
 
+    @view_step
     def apply_y_range(self, ch):
         lo_e, hi_e = self.y_edits[ch]
         try:
@@ -1025,6 +1768,7 @@ class FileView(QtWidgets.QWidget):
                 lo_e.setText(f"{y0:.6g}")
                 hi_e.setText(f"{y1:.6g}")
 
+    @view_step
     def jump_to_tag(self, i):
         a = self.abf
         if i >= len(a.tagComments):
@@ -1074,8 +1818,8 @@ class FileView(QtWidgets.QWidget):
         dlg.show()
 
     def close_data(self):
-        self._redraw_timer.stop()
-        self._readout_timer.stop()
+        for t in (self._redraw_timer, self._readout_timer, self._settle_timer, self._ov_timer):
+            t.stop()
         self.data.close()
 
 
@@ -1085,6 +1829,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.settings = QtCore.QSettings("jonway", "abfview")
+        self.quiet_errors = False  # --selftest：出错打印到终端，不弹模态框卡住
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
@@ -1102,6 +1847,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(self.stack)
         self.setAcceptDrops(True)
         self._build_shortcuts()
+        hint = QtWidgets.QLabel("坐标轴上拖出一段 = 放大 · ⌘+拖动 = 区域缩放 · 右键 = 菜单 · ⌘Z 上一视图 · H 帮助")
+        hint.setStyleSheet("color: #888; font-size: 11px;")
+        self.statusBar().addPermanentWidget(hint)
 
         geo = self.settings.value("geometry")
         if geo is not None:
@@ -1152,13 +1900,38 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("A", v("auto_all"))
         sc("X", v("fit_x"))
         sc("Y", v("fit_y"))
+        sc("Shift+A", v("full_scale_all"))
+        sc("B", v("zoom_between_cursors"))
+        sc("PgUp", v("pan_y", +1))
+        sc("PgDown", v("pan_y", -1))
+        sc("F5", v("_redraw_curves"))
+        # Clampfit 习惯：, / . 上一个 / 下一个 sweep（按不按 Shift 都行），F8 / ⇧F8 换文件，0 显隐 cursor
+        for key, k in ((",", -1), (".", +1), ("<", -1), (">", +1)):
+            sc(key, v("step", k))
+        sc("F8", lambda: self.step_file(+1))
+        sc("Shift+F8", lambda: self.step_file(-1))
+        sc("0", v("toggle_cursors"))
         sc("Z", v("toggle_rect"))
+        sc("F", v("toggle_follow"))
+        sc("V", v("toggle_overview"))
+        sc(QtGui.QKeySequence.Undo, v("undo_view"))
+        sc("Backspace", v("undo_view"))
+        sc(QtGui.QKeySequence.Redo, v("redo_view"))
         sc("K", v("toggle_cursors"))
         for k in CURSOR_STYLE:
             sc(str(k), v("place_cursor", k))
         sc("G", v("next_tag", +1))
         sc("Shift+G", v("next_tag", -1))
         sc("Ctrl+Shift+C", v("copy_readout"))
+
+    def keyPressEvent(self, e):
+        # Enter 切换只看当前 sweep ↔ 叠加全部（Clampfit 的 Toggle Sweep List）。
+        # 不做成 QShortcut，免得抢走范围输入框里的回车
+        w = self.view()
+        if e.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and w is not None:
+            w.toggle("overlay")
+            return
+        super().keyPressEvent(e)
 
     # ------------------------------------------------------------ 文件
     def open_dialog(self):
@@ -1180,7 +1953,11 @@ class MainWindow(QtWidgets.QMainWindow):
             data = AbfData(path)
             view = FileView(data, state=state)
         except Exception as ex:
-            QtWidgets.QMessageBox.critical(self, "无法打开", f"{path}\n\n{ex}")
+            if self.quiet_errors:
+                import traceback
+                traceback.print_exc()
+            else:
+                QtWidgets.QMessageBox.critical(self, "无法打开", f"{path}\n\n{ex}")
             return None
         view.status.connect(lambda msg, ms: self.statusBar().showMessage(msg, ms))
         self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
@@ -1300,6 +2077,7 @@ def main():
     app.setApplicationVersion(__version__)
     selftest = "--selftest" in sys.argv
     w = MainWindow()
+    w.quiet_errors = selftest
     app.window = w
     files = [a for a in sys.argv[1:] if not a.startswith("-") and os.path.isfile(a)]
     w.show()
@@ -1317,6 +2095,15 @@ def main():
                     v.toggle(which)
                     v.toggle(which)
                 v.auto_all()
+                x_full = tuple(v.plots[0].vb.viewRange()[0])
+                v.zoom_x(0.5)
+                v.set_axis_range(1, v.plots[0].vb, -1.0, 1.0)
+                v.undo_view()
+                v.undo_view()
+                ok = ok and np.allclose(v.plots[0].vb.viewRange()[0], x_full)
+                for which in ("toggle_follow", "toggle_overview"):
+                    getattr(v, which)()
+                    getattr(v, which)()
                 v.place_cursor(3)
                 ok = ok and bool(v.readout_text())
             print("SELFTEST OK" if ok else "SELFTEST FAILED", flush=True)
