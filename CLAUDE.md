@@ -68,6 +68,10 @@
 Clampfit 式菜单栏和图标工具栏（图标是 `_icon_painter` 用 QPainter 自己画的）、cursor 条、信号栏、红 / 黑配色、单击选 sweep、
 Toggle Sweep List、Hide Sweep、Select Sweeps、Distribute Traces、拼接分隔线、当前通道、cursor 焦点 + 方向键、数值框、Cursor 属性 / F4、
 Go to Cursor、Go to Tag、窗口属性、统计 + 结果窗口、平均 sweep、复制图像。
+之后同一晚又加了：拟合、阈值检测、全点直方图、功率谱、Quick I-V、平均 / 基线 / 滤波 / 减对照 / 通道文件运算（新窗口）、
+ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、episodic 用 ms、打开即叠加全部 sweep。
+修了：关闭正在建金字塔的文件段错误、平直曲线画成虚线、上千 tag 打开慢、外接盘冷打开慢、超大区间分析吃内存。
+在用户 `/Volumes/NERCN电生理/` 的真实数据上（全部是单通道；gap-free / episodic；int16 和 float32）抽 55 个文件跑过全套操作，0 错误。
 
 ## 可以继续做
 
