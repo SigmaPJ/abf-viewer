@@ -251,6 +251,28 @@ class AbfData:
         i = int(np.clip(i, 0, self.npts - 1))
         return float(self.raw[i, ch]) * self.gain[ch] + self.offset[ch]
 
+    QUICK_STATS = 4_000_000
+
+    def quick_stats(self, ch, i0, i1):
+        """读数用的区间统计：区间很大时 min / max 用金字塔（准确到 bin），平均用 ~50 万个均匀抽样估计。
+        返回 (mean, min, max, 是否近似)。"""
+        i0, i1 = max(0, i0), min(self.npts, i1)
+        if i1 - i0 <= self.QUICK_STATS:
+            s = self.stats(ch, i0, i1)
+            return None if s is None else (*s, False)
+        g, o = self.gain[ch], self.offset[ch]
+        idx = np.linspace(i0, i1 - 1, 500_000).astype(np.int64)
+        mean = float(self.raw[idx, ch].mean(dtype=np.float64)) * g + o
+        levels = self._pyr.get(ch)
+        if levels:
+            b, mn, mx = levels[min(len(levels) - 1, 2)]
+            ja, jb = i0 // b, max(i0 // b + 1, i1 // b)
+            lo, hi = float(mn[ja:jb].min()) * g + o, float(mx[ja:jb].max()) * g + o
+        else:
+            v = self.raw[idx, ch]
+            lo, hi = float(v.min()) * g + o, float(v.max()) * g + o
+        return mean, min(lo, hi), max(lo, hi), True
+
     def stats(self, ch, i0, i1):
         i0, i1 = max(0, i0), min(self.npts, i1)
         if i1 <= i0:
@@ -339,12 +361,11 @@ class AbfData:
             v = seg.reshape(m, b)
             return self._interleave(ch, v.min(1), v.max(1), ia + np.arange(m) * b, s0, xoff)
         if levels is None and not block:
-            # 大文件刚打开：每个像素抽 16 个样点求 min/max，先凑合着画
+            # 大文件刚打开：每个像素只抽 1 个样点先凑合着画（外接硬盘上冷读一次随机读要 ~0.4 ms，不能多抽）
             self.approx = True
-            m = int(np.ceil((ib - ia) / spp))
-            idx = (ia + np.arange(m)[:, None] * spp + np.linspace(0, spp - 1, 16)[None, :]).astype(np.int64)
-            v = self.raw[np.minimum(idx, ib - 1), ch]
-            return self._interleave(ch, v.min(1), v.max(1), idx[:, 0], s0, xoff)
+            idx = np.minimum((ia + np.arange(int(np.ceil((ib - ia) / spp))) * spp).astype(np.int64), ib - 1)
+            v = self.raw[idx, ch]
+            return self._interleave(ch, v, v, idx, s0, xoff)
         if levels is None:
             levels = self.pyramid(ch)
         lvl = None
@@ -1863,6 +1884,7 @@ def view_step(fn):
 
 
 class FileView(QtWidgets.QWidget):
+    show_panel_default = True  # 主窗口按设置改（默认隐藏右侧面板）
     status = QtCore.Signal(str, int)
     info = QtCore.Signal(str)  # 状态栏右下角：sweep / 通道信息（Clampfit 也放在右下角）
     prefs_changed = QtCore.Signal()  # 配色 / 网格 / 数值框等显示偏好变了，主窗口记下来给新文件用
@@ -2081,6 +2103,7 @@ class FileView(QtWidgets.QWidget):
             p.vb.sigRangeChanged.connect(lambda *_: self._sync_range_fields())
 
         self.panel = self._build_panel()
+        self.panel.setVisible(FileView.show_panel_default)
         hsplit.addWidget(self.panel)
         hsplit.setStretchFactor(0, 1)
         hsplit.setStretchFactor(1, 0)
@@ -2883,23 +2906,25 @@ class FileView(QtWidgets.QWidget):
             first = True
             for p, q in pairs:
                 i0, i1 = sorted((idx[p], idx[q]))
-                s = d.stats(ch, i0, i1 + 1)
+                s = d.quick_stats(ch, i0, i1 + 1)
                 if s is None:
                     continue
                 if first:
                     out += ["", f"[{self.names[ch]} {a.adcUnits[ch]}]"]
                     first = False
-                mean, lo, hi = s
-                out.append(f" {p}–{q}  mean {fmt(mean)}   p-p {fmt(hi - lo)}")
+                mean, lo, hi, approx = s
+                out.append(f" {p}–{q}  mean {'≈' if approx else ''}{fmt(mean)}   p-p {fmt(hi - lo)}")
                 out.append(f"       min {fmt(lo)}   max {fmt(hi)}")
         return out
 
-    def _update_readout(self):
-        self.cursor_text.setPlainText("\n".join(self._readout_lines()))
+    def _update_readout(self, force=False):
+        # 右侧面板藏着的时候不算（区间很大时要读很多数据）；复制读数时强制算
+        if force or self.panel.isVisibleTo(self):
+            self.cursor_text.setPlainText("\n".join(self._readout_lines()))
         self._update_cursor_boxes()
 
     def readout_text(self):
-        self._update_readout()
+        self._update_readout(force=True)
         where = "连续" if self.continuous else f"sweep {self.sweep + 1}"
         return f"{os.path.basename(self.data.path)}  {where}\n" + self.cursor_text.toPlainText()
 
@@ -3299,14 +3324,10 @@ class FileView(QtWidgets.QWidget):
         lo, hi = (float(v) for v in self._x_extent())
         s0, n, xoff = self._segments()[0]
         width = max(int(self.ov_box.width()), 200)
-        if n > 3_000_000 and not d.ready(ch):
-            # 金字塔还没建好：先用抽样凑一个大概的样子，过一会儿再刷新
-            step = max(1, n // (2 * width))
-            idx = np.arange(s0, s0 + n, step)
-            r = (idx - s0) / d.fs + xoff, d.scale(ch, d.raw[idx, ch])
+        # 金字塔还没建好时先用抽样（和主图抽的是同一批点，读过的页已经在缓存里），过一会儿再刷新
+        r = d.envelope(ch, s0, n, xoff, lo, hi, width, block=False)
+        if d.approx:
             self._ov_timer.start(300)
-        else:
-            r = d.envelope(ch, s0, n, xoff, lo, hi, width)
         if r is None or not len(r[1]):
             self.ov_curve.setData([], [])
         else:
@@ -4604,6 +4625,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.set_mode(mode)
         self.results = None
         self.show_panel = self.settings.value("show_panel", "false") in (True, "true")
+        FileView.show_panel_default = self.show_panel
         self._build_menus()
         self.info_label = QtWidgets.QLabel()
         self.info_label.setStyleSheet("color: #333; font-size: 11px; padding-right: 8px;")
@@ -4826,9 +4848,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def toggle_panel(self):
         self.show_panel = not self.show_panel
+        FileView.show_panel_default = self.show_panel
         self.settings.setValue("show_panel", self.show_panel)
         for i in range(self.tabs.count()):
             self.tabs.widget(i).panel.setVisible(self.show_panel)
+        if self.show_panel and self.view() is not None:
+            self.view()._update_readout(force=True)
         self._sync_checks()
 
     def show_results(self, rows=None, sheet="统计", columns=STAT_COLUMNS):

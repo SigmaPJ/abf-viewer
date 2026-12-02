@@ -366,6 +366,14 @@ if len(sys.argv) > 3:
         dd_.close()
     time.sleep(1.0)
     check("close during background build", True)
+    # 大区间的读数统计：min / max 用金字塔，平均是抽样估计
+    d2 = v2.data
+    d2.pyramid(0)
+    n2 = min(d2.npts, 12_000_000)
+    q = d2.quick_stats(0, 0, n2)
+    e = d2.stats(0, 0, n2)
+    check("quick stats approx", q[3] and abs(q[0] - e[0]) < 0.02 * (e[2] - e[1]) and np.isclose(q[1], e[1]) and np.isclose(q[2], e[2]),
+          f"{q} vs {e}")
 
 print("ALL OK" if not fails else f"FAILED: {fails}")
 app.quit()
