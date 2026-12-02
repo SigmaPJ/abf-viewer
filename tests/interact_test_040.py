@@ -440,3 +440,26 @@ if others:
     w.tabs.setCurrentWidget(src)
     check("back to first file", w.view() is src)
     w.settings.setValue("window_mode", "tabs")
+
+# 显示偏好记住给新文件用、最近打开
+v.set_grid(True)
+v.set_color_mode("channel")
+check("prefs saved", w._prefs().get("show_grid") is True and w._prefs().get("color_mode") == "channel", f"{w._prefs()}")
+rec = w.settings.value("recent") or []
+check("recent files recorded", d.path in rec, f"{rec[:2]}")
+w._fill_recent_menu()
+check("recent menu filled", any(a.text() == os.path.basename(d.path) for a in w.recent_menu.actions()))
+v.set_grid(False)
+v.set_color_mode("clampfit")
+v.toggle_cursor_boxes()
+check("boxes toolbar synced", v.act_boxes.isChecked() == v.cursor_boxes)
+v.toggle_cursor_boxes()
+
+# 打印（输出到 PDF）
+from PySide6 import QtPrintSupport
+pr = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.HighResolution)
+pr.setOutputFormat(QtPrintSupport.QPrinter.PdfFormat)
+pdf = os.path.join(tempfile.mkdtemp(), "print.pdf")
+pr.setOutputFileName(pdf)
+w.print_view(pr)
+check("print to pdf", os.path.exists(pdf) and os.path.getsize(pdf) > 5000, f"{os.path.getsize(pdf) if os.path.exists(pdf) else 0}")

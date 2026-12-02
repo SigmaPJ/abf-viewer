@@ -21,7 +21,7 @@ import types
 import numpy as np
 import pyabf
 import pyqtgraph as pg
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
 __version__ = "0.4.0"
 APP_NAME = "ABF Viewer"
@@ -1801,6 +1801,7 @@ def view_step(fn):
 class FileView(QtWidgets.QWidget):
     status = QtCore.Signal(str, int)
     info = QtCore.Signal(str)  # 状态栏右下角：sweep / 通道信息（Clampfit 也放在右下角）
+    prefs_changed = QtCore.Signal()  # 配色 / 网格 / 数值框等显示偏好变了，主窗口记下来给新文件用
 
     def __init__(self, data: AbfData, state=None, parent=None):
         super().__init__(parent)
@@ -2756,7 +2757,12 @@ class FileView(QtWidgets.QWidget):
 
     def set_cursor_boxes(self, on):
         self.cursor_boxes = on
+        if hasattr(self, "act_boxes") and self.act_boxes.isChecked() != on:
+            self.act_boxes.blockSignals(True)
+            self.act_boxes.setChecked(on)
+            self.act_boxes.blockSignals(False)
         self._update_cursor_boxes()
+        self.prefs_changed.emit()
 
     def toggle_cursor_boxes(self):
         self.set_cursor_boxes(not self.cursor_boxes)
@@ -3110,6 +3116,7 @@ class FileView(QtWidgets.QWidget):
         for p in self.plots + [self.cmd_plot]:
             p.vb.setMouseMode(pg.ViewBox.RectMode if on else pg.ViewBox.PanMode)
         self.status.emit("绘图区拖动 = 框选缩放" if on else "绘图区拖动 = 平移", 2000)
+        self.prefs_changed.emit()
 
     def toggle_follow(self):
         self.act_follow.toggle()
@@ -3119,6 +3126,7 @@ class FileView(QtWidgets.QWidget):
         if on:
             self.fit_y()
         self.status.emit("Y 跟随：开（翻 sweep / 平移时自动适配 Y）" if on else "Y 跟随：关", 2000)
+        self.prefs_changed.emit()
 
     def toggle_overview(self):
         self.act_overview.toggle()
@@ -3128,17 +3136,20 @@ class FileView(QtWidgets.QWidget):
         self.ov_widget.setVisible(on)
         if on:
             self._refresh_overview()
+        self.prefs_changed.emit()
 
     def set_color_mode(self, mode):
         self.color_mode = mode
         self._pen_key = None
         self._update_signal_bars()
         self._redraw_curves()
+        self.prefs_changed.emit()
 
     def set_grid(self, on):
         self.show_grid = on
         for p in self.plots + [self.cmd_plot]:
             p.showGrid(x=on, y=on, alpha=0.15)
+        self.prefs_changed.emit()
 
     def window_properties(self):
         """双击绘图区：窗口属性（对应 Clampfit 的 Analysis Window Properties，只做了常用的几项）。"""
@@ -4503,7 +4514,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.settings = QtCore.QSettings("jonway", "abfview")
+        # 测试时用 ABFVIEW_SETTINGS 换一个设置文件，免得改掉自己平时用的设置
+        self.settings = QtCore.QSettings("jonway", os.environ.get("ABFVIEW_SETTINGS", "abfview"))
         self.quiet_errors = False  # --selftest：出错打印到终端，不弹模态框卡住
         self.tabs = DocArea()
         self.tabs.tabCloseRequested.connect(self.close_tab)
@@ -4570,6 +4582,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = mb.addMenu("文件")
         act(m, "打开…", self.open_dialog, QtGui.QKeySequence.Open, needs_view=False)
+        self.recent_menu = m.addMenu("最近打开")
+        self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         act(m, "关闭", lambda: self.close_tab(self.tabs.currentIndex()), QtGui.QKeySequence.Close)
         m.addSeparator()
         act(m, "下一个数据文件", lambda: self.step_file(+1), "F8", alias=("]",))
@@ -4580,6 +4594,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "导出为 ATF（Clampfit 文本）…", v("export_atf"))
         act(m, "存成 ABF（当前通道）…", v("save_abf"), "Ctrl+S")
         act(m, "存平均为 CSV…", v("save_average"))
+        m.addSeparator()
+        act(m, "打印…", self.print_view, QtGui.QKeySequence.Print)
         act(m, "退出", self.close, QtGui.QKeySequence.Quit, needs_view=False, role=QtGui.QAction.QuitRole)
 
         m = mb.addMenu("编辑")
@@ -4794,9 +4810,68 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.setCurrentIndex(i)
         self.setFocus()
 
+    PREF_KEYS = ("color_mode", "show_grid", "cursor_boxes", "show_overview", "y_follow", "rect_mode")
+
+    def _prefs(self):
+        """新打开的文件沿用上次的显示偏好（配色、网格、数值框、缩略图、Y 跟随、框选缩放）。"""
+        out = {}
+        for k in self.PREF_KEYS:
+            v = self.settings.value("pref_" + k)
+            if v is None:
+                continue
+            out[k] = v if k == "color_mode" else v in (True, "true")
+        return out
+
+    def _save_prefs(self, w=None):
+        w = w or self.view()
+        if w is None:
+            return
+        for k in self.PREF_KEYS:
+            self.settings.setValue("pref_" + k, getattr(w, k))
+
+    def _add_recent(self, path):
+        rec = [p for p in (self.settings.value("recent") or []) if isinstance(p, str) and p != path]
+        self.settings.setValue("recent", [path] + rec[:9])
+
+    def _fill_recent_menu(self):
+        m = self.recent_menu
+        m.clear()
+        rec = [p for p in (self.settings.value("recent") or []) if isinstance(p, str)]
+        for p in rec:
+            a = m.addAction(os.path.basename(p), lambda p=p: self.open_files([p]))
+            a.setToolTip(p)
+            a.setEnabled(os.path.exists(p))
+        if rec:
+            m.addSeparator()
+            m.addAction("清空列表", lambda: self.settings.setValue("recent", []))
+        else:
+            m.addAction("（还没有）").setEnabled(False)
+
+    def print_view(self, printer=None):
+        """打印当前文件的绘图区（cursor 条 + 各通道），按纸张大小等比缩放。传入 printer 时不弹对话框。"""
+        w = self.view()
+        if w is None:
+            return
+        if printer is None:
+            printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.HighResolution)
+            printer.setPageOrientation(QtGui.QPageLayout.Landscape)
+            dlg = QtPrintSupport.QPrintDialog(printer, self)
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return
+        pm = w.plot_area.grab()
+        p = QtGui.QPainter(printer)
+        r = p.viewport()
+        size = pm.size().scaled(r.size(), QtCore.Qt.KeepAspectRatio)
+        p.setViewport(r.x(), r.y(), size.width(), size.height())
+        p.setWindow(pm.rect())
+        p.drawPixmap(0, 0, pm)
+        p.end()
+
     def _make_view(self, path, state=None, data=None):
         try:
             data = data or AbfData(path)
+            if state is None:
+                state = self._prefs()
             view = FileView(data, state=state)
         except Exception as ex:
             if self.quiet_errors:
@@ -4807,6 +4882,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return None
         view.status.connect(lambda msg, ms: self.statusBar().showMessage(msg, ms))
         view.info.connect(lambda t, view=view: self.info_label.setText(t) if self.view() is view else None)
+        view.prefs_changed.connect(lambda view=view: self._save_prefs(view))
         view.panel.setVisible(self.show_panel)
         if os.path.exists(path):
             self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
@@ -4828,6 +4904,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     continue
                 last = self.tabs.addTab(view, os.path.basename(path))
                 self.tabs.setTabToolTip(last, path)
+                self._add_recent(path)
         if last is not None:
             self.stack.setCurrentWidget(self.tabs)
             self.tabs.setCurrentIndex(last)
@@ -4937,6 +5014,8 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     selftest = "--selftest" in sys.argv
+    if selftest:
+        os.environ.setdefault("ABFVIEW_SETTINGS", "abfview-selftest")
     w = MainWindow()
     w.quiet_errors = selftest
     app.window = w

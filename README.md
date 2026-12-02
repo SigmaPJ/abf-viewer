@@ -31,6 +31,7 @@
 - **4 根 cursor**：Δt、ΔY、1/Δt，区间 mean / min / max / 峰峰值，一键复制读数
 - **Tag**：直接标在图上，列表双击跳转
 - 刺激命令波形（DAC）、多通道、⌘C 复制图像直接贴进 PPT；右侧信息面板按 P 显示 / 隐藏
+- 文件 ▸ 最近打开、⌘P 打印；配色、网格、数值框等显示偏好会记住，新打开的文件沿用
 - 支持 ABF1 和 ABF2（解析基于 [pyABF](https://github.com/swharden/pyABF)）
 
 ## 安装（macOS）

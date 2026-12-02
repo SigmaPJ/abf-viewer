@@ -5,10 +5,12 @@ import tempfile
 import sys
 
 sys.path.insert(0, sys.argv[1])
+os.environ.setdefault("ABFVIEW_SETTINGS", "abfview-test")  # 不碰平时用的设置
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets, QtTest
 
 import abfview
+QtCore.QSettings("jonway", os.environ["ABFVIEW_SETTINGS"]).clear()
 import pyqtgraph as pg
 
 app = abfview.App([])
