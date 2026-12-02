@@ -358,3 +358,26 @@ while w.tabs.count() > nt:
     w.close_tab(w.tabs.count() - 1)
 w.tabs.setCurrentWidget(src)
 check("derived tabs closed", w.view() is src)
+
+# 拟合
+v.fit_x()
+x0v, x1v = xr()
+v._set_cursor(1, x0v + 0.2 * (x1v - x0v))
+v._set_cursor(2, x0v + 0.4 * (x1v - x0v))
+rows = v.compute_fit(0, 0, False, 0)
+check("fit rows", rows and len(rows) == 1 and np.isfinite(rows[0][FIT_R2 := abfview.FIT_COLUMNS.index("R²")]), f"{rows[:1]}")
+check("fit curve drawn", len(v.fit_curves[v.active_ch].getData()[0]) > 3)
+check("fit results sheet", "拟合" in w.results.sheets and w.results.sheets["拟合"][0].rowCount() >= 1)
+rows = v.compute_fit(2, 0, True, 0)
+check("line fit all channels", len(rows) == sum(cb.isChecked() for cb in v.ch_checks))
+v.clear_fits()
+check("clear fits", not v.fits and (v.fit_curves[0].getData()[0] is None or len(v.fit_curves[0].getData()[0]) == 0))
+w.results.close()
+w.activateWindow()
+QtTest.QTest.qWaitForWindowActive(w)
+# 合成数据
+tt = np.arange(5000) / 10000.0
+p_, _ = abfview.fit_curve(tt, 4 * np.exp(-tt / 0.03) + 1, 0)
+check("fit_curve single exp", abs(p_["tau1"] - 30) < 0.1 and abs(p_["A1"] - 4) < 1e-3 and abs(p_["C"] - 1) < 1e-3, f"{p_}")
+p_, _ = abfview.fit_curve(tt, 4 * np.exp(-tt / 0.005) + 2 * np.exp(-tt / 0.1) - 1, 1)
+check("fit_curve double exp", abs(p_["tau1"] - 5) < 0.1 and abs(p_["tau2"] - 100) < 2, f"{p_}")

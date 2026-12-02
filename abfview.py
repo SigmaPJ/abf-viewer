@@ -100,6 +100,8 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
 
 分析
   ⌘⇧T            统计（cursor 之间的峰值、面积、上升时间、半高宽、斜率…），结果进结果窗口
+  ⌘⇧F            拟合（单指数 / 双指数 / 直线，蓝色曲线），⌘⇧I  Quick I-V
+  分析 ▸ …→ 新窗口   平均、基线校正、滤波、减对照（原文件不动）；文件 ▸ 导出 ATF / 存成 ABF（⌘S）
   分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
 Tag
@@ -571,6 +573,93 @@ def segment_stats(y, fs, t0, base=0.0, polarity="pos"):
                 max=float(y.max()), min=float(y.min()))
 
 
+# ======================================================== 曲线拟合（Clampfit 的 Analyze ▸ Fit，常用的几种）
+FIT_COLUMNS = ["文件", "Sweep", "通道", "函数", "区间起 (s)", "区间止 (s)", "A1", "τ1 (ms)", "A2", "τ2 (ms)",
+               "C（稳态）", "斜率 (单位/s)", "截距", "加权 τ (ms)", "SSE", "R²"]
+FIT_FUNCS = ("单指数 A·e^(−t/τ) + C", "双指数 A1·e^(−t/τ1) + A2·e^(−t/τ2) + C", "直线 a·t + b")
+
+
+def _nelder_mead(f, x0, step=0.5, iters=300, tol=1e-10):
+    """很小的 Nelder–Mead（不想为这个引入 scipy）。"""
+    n = len(x0)
+    pts = [np.asarray(x0, float)] + [np.asarray(x0, float) + step * np.eye(n)[i] for i in range(n)]
+    vals = [f(p) for p in pts]
+    for _ in range(iters):
+        order = np.argsort(vals)
+        pts, vals = [pts[i] for i in order], [vals[i] for i in order]
+        if abs(vals[-1] - vals[0]) <= tol * (abs(vals[0]) + 1e-30):
+            break
+        c = np.mean(pts[:-1], axis=0)
+        xr = c + (c - pts[-1])
+        fr = f(xr)
+        if fr < vals[0]:
+            xe = c + 2 * (c - pts[-1])
+            fe = f(xe)
+            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
+        elif fr < vals[-2]:
+            pts[-1], vals[-1] = xr, fr
+        else:
+            xc = c + 0.5 * (pts[-1] - c)
+            fc = f(xc)
+            if fc < vals[-1]:
+                pts[-1], vals[-1] = xc, fc
+            else:
+                pts = [pts[0]] + [pts[0] + 0.5 * (p - pts[0]) for p in pts[1:]]
+                vals = [vals[0]] + [f(p) for p in pts[1:]]
+    i = int(np.argmin(vals))
+    return pts[i], vals[i]
+
+
+def fit_curve(t, y, func=0):
+    """拟合 y(t)，t 从区间起点算起（同 Clampfit）。指数拟合用 variable projection：
+    τ 固定时 A、C 是线性最小二乘，只需要搜 log τ。返回 (参数 dict, 拟合曲线)。"""
+    t = np.asarray(t, dtype=np.float64)
+    t = t - t[0]
+    y = np.asarray(y, dtype=np.float64)
+    if func == 2:
+        a, b = np.polyfit(t, y, 1)
+        yf = a * t + b
+        p = dict(slope=a, intercept=b)
+    else:
+        T = max(t[-1], 1e-9)
+        dt = T / max(len(t) - 1, 1)
+        sub = slice(None, None, max(1, len(t) // 4000))  # 搜 τ 时用抽样，最后在全部点上解
+
+        def solve(taus, ts, ys):
+            M = np.column_stack([np.exp(-ts / tau) for tau in taus] + [np.ones_like(ts)])
+            coef, *_ = np.linalg.lstsq(M, ys, rcond=None)
+            r = ys - M @ coef
+            return float(r @ r), coef
+
+        lo, hi = np.log(max(dt / 2, 1e-9)), np.log(T * 20)
+        ts, ys = t[sub], y[sub]
+        if func == 0:
+            grid = np.linspace(lo, hi, 80)
+            k = int(np.argmin([solve([np.exp(g)], ts, ys)[0] for g in grid]))
+            best, _ = _nelder_mead(lambda x: solve([np.exp(np.clip(x[0], lo, hi))], ts, ys)[0], [grid[k]], step=0.1)
+            taus = [float(np.exp(np.clip(best[0], lo, hi)))]
+        else:
+            grid = np.linspace(lo, hi, 24)
+            cand = [(solve([np.exp(g1), np.exp(g2)], ts, ys)[0], g1, g2)
+                    for i, g1 in enumerate(grid) for g2 in grid[i + 1:]]
+            _, g1, g2 = min(cand)
+            best, _ = _nelder_mead(lambda x: solve(np.exp(np.clip(x, lo, hi)), ts, ys)[0], [g1, g2], step=0.3)
+            taus = sorted(float(v) for v in np.exp(np.clip(best, lo, hi)))
+        _, coef = solve(taus, t, y)
+        M = np.column_stack([np.exp(-t / tau) for tau in taus] + [np.ones_like(t)])
+        yf = M @ coef
+        p = dict(A1=coef[0], tau1=taus[0] * 1e3, C=coef[-1])
+        if func == 1:
+            p.update(A2=coef[1], tau2=taus[1] * 1e3)
+            w = abs(coef[0]) + abs(coef[1])
+            p["tau_w"] = (abs(coef[0]) * taus[0] + abs(coef[1]) * taus[1]) / w * 1e3 if w else np.nan
+    r = y - yf
+    sse = float(r @ r)
+    sst = float(((y - y.mean()) ** 2).sum())
+    p.update(sse=sse, r2=1 - sse / sst if sst > 0 else np.nan)
+    return p, yf
+
+
 # ======================================================== 工具栏图标（自己画的，不用任何外部素材）
 _ICONS = {}
 
@@ -722,6 +811,14 @@ def _icon_painter(name, p):
     elif name == "stats":
         for i, h in enumerate((6, 11, 8, 14)):
             p.fillRect(QtCore.QRectF(2 + i * 4, 17 - h, 3, h), blue if i != 3 else red)
+    elif name == "fit":
+        xs = np.linspace(2, 16, 8)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(ink)
+        for x in xs:
+            yv = 3 + 11 * (1 - np.exp(-(x - 2) / 3.5)) + (0.9 if int(x) % 2 else -0.9)
+            p.drawEllipse(QtCore.QPointF(x, 18 - yv), 1.1, 1.1)
+        line(*[(x, 18 - (3 + 11 * (1 - np.exp(-(x - 2) / 3.5)))) for x in np.linspace(2, 16, 20)], c=blue, w=1.6)
     elif name == "average":
         wave(6, c=grey, amp=3)
         wave(12, c=grey, amp=2)
@@ -1387,22 +1484,20 @@ class StatsDialog(QtWidgets.QDialog):
 
 
 class ResultsWindow(QtWidgets.QWidget):
-    """结果表（Clampfit 的 Results 窗口）：每次统计往后追加，可以复制、存 CSV、清空。"""
+    """结果窗口（Clampfit 的 Results 窗口）：分页（统计、拟合…），每次分析往后追加；复制、存 CSV、清空。"""
 
     def __init__(self, parent=None):
         super().__init__(parent, QtCore.Qt.Window)
         self.setWindowTitle("结果 (Results)")
         self.resize(1100, 380)
         lay = QtWidgets.QVBoxLayout(self)
-        self.table = QtWidgets.QTableWidget(0, len(STAT_COLUMNS))
-        self.table.setHorizontalHeaderLabels(STAT_COLUMNS)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        lay.addWidget(self.table)
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setTabPosition(QtWidgets.QTabWidget.South)  # Clampfit 的结果表页签在下面
+        lay.addWidget(self.tabs)
+        self.sheets = {}  # 名字 -> (table, columns)
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("复制全部", self.copy_all), ("复制选中行", self.copy_selected), ("存成 CSV…", self.save_csv),
-                         ("清空", lambda: self.table.setRowCount(0))):
+                         ("清空这一页", lambda: self.table.setRowCount(0) if self.table else None)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(lambda *_, fn=fn: fn())
             row.addWidget(b)
@@ -1410,8 +1505,27 @@ class ResultsWindow(QtWidgets.QWidget):
         lay.addLayout(row)
         QtGui.QShortcut(QtGui.QKeySequence.Copy, self, self.copy_selected)
 
-    def add_rows(self, rows):
-        t = self.table
+    @property
+    def table(self):
+        return self.tabs.currentWidget()
+
+    def _columns(self):
+        for t, cols in self.sheets.values():
+            if t is self.table:
+                return cols
+        return []
+
+    def add_rows(self, rows, sheet="统计", columns=STAT_COLUMNS):
+        if sheet not in self.sheets:
+            t = QtWidgets.QTableWidget(0, len(columns))
+            t.setHorizontalHeaderLabels(columns)
+            t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+            t.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+            self.sheets[sheet] = (t, list(columns))
+            self.tabs.addTab(t, sheet)
+        t = self.sheets[sheet][0]
+        self.tabs.setCurrentWidget(t)
         for r in rows:
             i = t.rowCount()
             t.insertRow(i)
@@ -1424,20 +1538,25 @@ class ResultsWindow(QtWidgets.QWidget):
         t.scrollToBottom()
 
     def _text(self, rows, sep="\t"):
-        out = [sep.join(STAT_COLUMNS)]
+        cols, t = self._columns(), self.table
+        out = [sep.join(cols)]
         for i in rows:
-            out.append(sep.join(self.table.item(i, j).text() if self.table.item(i, j) else ""
-                                for j in range(len(STAT_COLUMNS))))
+            out.append(sep.join(t.item(i, j).text() if t.item(i, j) else "" for j in range(len(cols))))
         return "\n".join(out)
 
     def copy_all(self):
-        QtWidgets.QApplication.clipboard().setText(self._text(range(self.table.rowCount())))
+        if self.table:
+            QtWidgets.QApplication.clipboard().setText(self._text(range(self.table.rowCount())))
 
     def copy_selected(self):
+        if not self.table:
+            return
         rows = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()}) or range(self.table.rowCount())
         QtWidgets.QApplication.clipboard().setText(self._text(rows))
 
     def save_csv(self):
+        if not self.table:
+            return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 CSV", "results.csv", "CSV (*.csv)")
         if path:
             with open(path, "w", encoding="utf-8-sig") as f:
@@ -1643,6 +1762,7 @@ class FileView(QtWidgets.QWidget):
         self._cursor_tag = {}       # cursor -> 上次移到的 tag
         self._pen_key = None
         self.show_average = False
+        self.fits = {}  # (通道, sweep 或 None) -> (t, 拟合曲线)
         self.mouse_x = None
         self._last_pair = (1, 2)
         self._syncing = False
@@ -1758,6 +1878,7 @@ class FileView(QtWidgets.QWidget):
         self.plot_split.setStyleSheet("QSplitter::handle { background: #d0d3d8; }"
                                       "QSplitter::handle:hover { background: #8aa4c8; }")
         self.plot_widgets, self.plots, self.curves, self.ov_curves, self.avg_curves = [], [], [], [], []
+        self.fit_curves = []
         for ch in range(d.nch):
             w, p = self._make_plot()
             ov = pg.PlotCurveItem(pen=pg.mkPen((150, 150, 150, 110), width=1))
@@ -1769,6 +1890,10 @@ class FileView(QtWidgets.QWidget):
             avg.setZValue(12)
             p.addItem(avg)
             self.avg_curves.append(avg)
+            fc = pg.PlotCurveItem(pen=pg.mkPen("#1f6fe0", width=2))
+            fc.setZValue(13)
+            p.addItem(fc)
+            self.fit_curves.append(fc)
             if ch > 0:
                 p.setXLink(self.plots[0])
             self.plot_widgets.append(w)
@@ -1917,7 +2042,8 @@ class FileView(QtWidgets.QWidget):
                              self.cursor_boxes)
         act("bring", "Bring Cursors：把 cursor 拉到视野内（⇧ + 单击绘图区）", self.bring_cursors)
         tb.addSeparator()
-        act("stats", "Statistics：cursor 之间的统计（峰值、面积、上升时间…）", self.statistics)
+        act("stats", "Statistics：cursor 之间的统计（峰值、面积、上升时间…）（⌘⇧T）", self.statistics)
+        act("fit", "Fit：在 cursor 之间拟合单 / 双指数或直线（⌘⇧F）", self.fit_dialog)
         self.act_average = act("average", "Average Traces：叠加显示的 sweep 的平均（绿色）", self._set_average, False)
         self.act_average.setEnabled(multi)
         tb.addSeparator()
@@ -2223,6 +2349,16 @@ class FileView(QtWidgets.QWidget):
             else:
                 self.ov_curves[ch].setData([], [])
                 self.disp_overlay.pop(ch, None)
+            fx, fy = [], []
+            for s in ([None] if self.continuous else shown):
+                f = self.fits.get((ch, s))
+                if f is not None:
+                    fx += [f[0], [np.nan]]
+                    fy += [f[1] + np.float32(off.get(s, 0.0)), [np.nan]]
+            if fx:
+                self.fit_curves[ch].setData(np.concatenate(fx), np.concatenate(fy).astype(np.float32), connect="finite")
+            else:
+                self.fit_curves[ch].setData([], [])
             ac = self.avg_curves[ch]
             if multi and self.show_average:
                 r = env_from_array(self.average_trace(ch), 0.0, d.fs, xa, xb, width)
@@ -3122,6 +3258,9 @@ class FileView(QtWidgets.QWidget):
         if self.abf.tagComments:
             m.addAction("转到 tag…", self.go_to_tag)
         m.addAction("统计… (Statistics)", self.statistics)
+        m.addAction("拟合… (Fit)", self.fit_dialog)
+        if self.fits:
+            m.addAction("清除拟合曲线", self.clear_fits)
         m.addSeparator()
         a = m.addAction("上一视图（⌘Z）", self.undo_view)
         a.setEnabled(bool(self._hist))
@@ -3322,12 +3461,15 @@ class FileView(QtWidgets.QWidget):
         rows = self.compute_statistics(**dlg.options())
         if not rows:
             return
+        self._to_results(rows, "统计", STAT_COLUMNS)
+
+    def _to_results(self, rows, sheet, columns):
         win = self.window()
         if hasattr(win, "show_results"):
-            win.show_results(rows)
+            win.show_results(rows, sheet, columns)
         else:
             self._results = getattr(self, "_results", None) or ResultsWindow()
-            self._results.add_rows(rows)
+            self._results.add_rows(rows, sheet, columns)
             self._results.show()
 
     def compute_statistics(self, region=0, base=0, base_val=0.0, pol="pos", all_ch=False, sweeps=0):
@@ -3622,6 +3764,62 @@ class FileView(QtWidgets.QWidget):
         arr = np.vstack([d.scaled(ch, int(d.sweep_starts[s]), int(d.sweep_starts[s]) + n) for s in ss])
         write_abf1(path, arr, d.fs, units=self.abf.adcUnits[ch])
         self.status.emit(f"已存 {len(ss)} 条 sweep（{self.names[ch]}）：{path}", 4000)
+
+    def fit_dialog(self):
+        placed = {k for k, v in self.cursor_pos.items() if v is not None}
+        dlg = FormDialog("拟合 (Fit)", [
+            ("func", "函数", _combo(list(FIT_FUNCS))),
+            ("region", "拟合区间", _combo(["Cursor 1–2", "Cursor 3–4"], 1 if self._last_pair == (3, 4) and {3, 4} <= placed else 0)),
+            ("chans", "通道", _combo([f"当前通道（{self.names[self.active_ch]}）", "全部显示的通道"])),
+            ("sweeps", "Sweep", _combo(["当前 sweep", "显示中的 sweep", "全部 sweep"],
+                                       1 if self._multi() else 0)),
+        ], "t 从区间起点算起（同 Clampfit）。拟合曲线用蓝色画在图上，参数进结果窗口的“拟合”页。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_fit(o["func"], o["region"], o["chans"] == 1, o["sweeps"])
+
+    def compute_fit(self, func=0, region=0, all_ch=False, sweeps=0):
+        d, cp = self.data, self.cursor_pos
+        a, b = (1, 2) if region == 0 else (3, 4)
+        if cp.get(a) is None or cp.get(b) is None:
+            self.status.emit("这对 cursor 还没放好", 2500)
+            return None
+        t0, t1 = sorted((cp[a], cp[b]))
+        chans = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()] if all_ch else [self.active_ch]
+        if self.continuous:
+            segs = [(None, 0, d.npts)]
+        else:
+            ss = [self.sweep] if sweeps == 0 else self.shown_sweeps() if sweeps == 1 else range(d.sweep_count)
+            segs = [(s, int(d.sweep_starts[s]), int(d.sweep_lens[s])) for s in ss]
+        name = os.path.basename(d.path)
+        rows = []
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for s, s0, n in segs:
+                i0 = int(np.clip(round(t0 * d.fs), 0, n - 1))
+                i1 = int(np.clip(round(t1 * d.fs), 0, n - 1)) + 1
+                if i1 - i0 < 4:
+                    continue
+                x = np.arange(i0, i1) / d.fs
+                for ch in chans:
+                    p, yf = fit_curve(x, d.scaled(ch, s0 + i0, s0 + i1), func)
+                    self.fits[(ch, s)] = (x, yf.astype(np.float32))
+                    g = p.get
+                    rows.append([name, "—" if s is None else s + 1, self.names[ch], FIT_FUNCS[func].split()[0],
+                                 x[0], x[-1], g("A1", "—"), g("tau1", "—"), g("A2", "—"), g("tau2", "—"), g("C", "—"),
+                                 g("slope", "—"), g("intercept", "—"), g("tau_w", "—"), p["sse"], p["r2"]])
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        rows = [[float(v) if isinstance(v, np.floating) else v for v in r] for r in rows]
+        self._redraw_curves()
+        if rows:
+            self._to_results(rows, "拟合", FIT_COLUMNS)
+        return rows
+
+    def clear_fits(self):
+        self.fits.clear()
+        self._redraw_curves()
 
     def _set_average(self, on):
         self.show_average = on
@@ -4056,6 +4254,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("分析")
         act(m, "统计 (Statistics)…", v("statistics"), "Ctrl+Shift+T")
         act(m, "Quick I-V (Quick Graph)…", v("quick_iv"), "Ctrl+Shift+I")
+        act(m, "拟合 (Fit)…", v("fit_dialog"), "Ctrl+Shift+F")
+        act(m, "清除拟合曲线", v("clear_fits"))
         act(m, "叠加 sweep 的平均曲线（绿色）", v("toggle_average"), check=lambda w: w.show_average)
         m.addSeparator()
         act(m, "平均 sweep → 新窗口 (Average Traces)", v("average_to_window"))
@@ -4146,11 +4346,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.widget(i).panel.setVisible(self.show_panel)
         self._sync_checks()
 
-    def show_results(self, rows=None):
+    def show_results(self, rows=None, sheet="统计", columns=STAT_COLUMNS):
         if self.results is None:
             self.results = ResultsWindow(self)
         if rows:
-            self.results.add_rows(rows)
+            self.results.add_rows(rows, sheet, columns)
         self.results.show()
         self.results.raise_()
 
