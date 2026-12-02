@@ -154,21 +154,23 @@ def format_sweep_list(idx):
 
 
 def env_from_array(y, x0, fs, xa, xb, width):
-    """内存数组（如命令波形）的可见区间 min/max 降采样。"""
+    """内存数组（如命令波形、平均）的可见区间 min/max 降采样（每像素一个 bin，同 AbfData.envelope）。"""
     n = len(y)
     ia = max(0, int((xa - x0) * fs) - 1)
     ib = min(n, int(np.ceil((xb - x0) * fs)) + 2)
     if ib <= ia:
         return None
     seg = y[ia:ib]
-    b = int((ib - ia) / (2 * width))
-    if b < 4:
+    spp = (ib - ia) / max(width, 1)
+    if spp <= 1.5:
         return np.arange(ia, ib) / fs + x0, seg
-    m = len(seg) // b
-    v = seg[:m * b].reshape(m, b)
-    xs = (ia + np.arange(m) * b) / fs + x0
-    x = np.empty(2 * m)
-    x[0::2], x[1::2] = xs, xs + b / (2 * fs)
+    b = int(np.ceil(spp))
+    m = -(-len(seg) // b)
+    pad = m * b - len(seg)
+    if pad:
+        seg = np.concatenate([seg, np.repeat(seg[-1:], pad)])
+    v = seg.reshape(m, b)
+    x = np.repeat((ia + np.arange(m) * b) / fs + x0, 2)
     yy = np.empty(2 * m, dtype=np.float32)
     yy[0::2], yy[1::2] = v.min(1), v.max(1)
     return x, yy
@@ -311,40 +313,43 @@ class AbfData:
         if self._closed:
             self._close_mmap()
 
-    def envelope(self, ch, s0, n, xoff, xa, xb, width):
-        """数据区间 [s0, s0+n) 中可见部分 [xa, xb] 的显示数组（x 从 xoff 开始）。"""
+    def envelope(self, ch, s0, n, xoff, xa, xb, width, block=True):
+        """数据区间 [s0, s0+n) 中可见部分 [xa, xb] 的显示数组（x 从 xoff 开始）。
+        每个屏幕像素一个（或略宽的）bin，给出 min、max 两个点，x 相同 → 每列一笔竖线。bin 不能比 1 像素窄：
+        非抗锯齿的细线会把不到 1 像素长的线段丢掉，平直的地方就成了虚线。
+        block=False：金字塔还没建好、可见区间又很大时不等它，先返回抽样的近似（self.approx 置 True）。"""
+        self.approx = False
         fs = self.fs
         ia = s0 + max(0, int(np.floor((xa - xoff) * fs)) - 1)
         ib = s0 + min(n, int(np.ceil((xb - xoff) * fs)) + 2)
         if ib <= ia:
             return None
-        target = (ib - ia) / (2.0 * max(width, 100))
-        if target < 2 * self.BASE_BIN:
-            # 每像素只有几个到十几个样点：直接对可见区间求 min/max。
-            # 不能直接画原始点——非抗锯齿的细线会丢掉不到 1 像素长的线段，曲线看起来像虚线
-            b = int(target)
-            if b < 2:
-                return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
+        spp = (ib - ia) / max(width, 100)  # 每像素样点数
+        if spp <= 1.5:
+            return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
+        levels = self._pyr.get(ch)
+        if spp < 2 * self.BASE_BIN or (levels is None and ib - ia <= 3_000_000):
+            # 样点不多（或金字塔还没建好但区间不大）：直接对可见区间求 min/max，不等待
+            b = int(np.ceil(spp))
             seg = self.raw[ia:ib, ch]
             m = -(-len(seg) // b)
             pad = m * b - len(seg)
             if pad:
                 seg = np.concatenate([seg, np.repeat(seg[-1:], pad)])
             v = seg.reshape(m, b)
-            return self._interleave(ch, v.min(1), v.max(1), ia + np.arange(m) * b, b, s0, xoff)
-        levels = self._pyr.get(ch)
-        if levels is None and (ib - ia) <= 3_000_000:
-            # 金字塔还没建好：直接对可见区间现场求 min/max，不等待
-            b = int(target)
-            seg = self.raw[ia:ib, ch]
-            m = len(seg) // b
-            v = seg[:m * b].reshape(m, b)
-            return self._interleave(ch, v.min(1), v.max(1), ia + np.arange(m) * b, b, s0, xoff)
+            return self._interleave(ch, v.min(1), v.max(1), ia + np.arange(m) * b, s0, xoff)
+        if levels is None and not block:
+            # 大文件刚打开：每个像素抽 16 个样点求 min/max，先凑合着画
+            self.approx = True
+            m = int(np.ceil((ib - ia) / spp))
+            idx = (ia + np.arange(m)[:, None] * spp + np.linspace(0, spp - 1, 16)[None, :]).astype(np.int64)
+            v = self.raw[np.minimum(idx, ib - 1), ch]
+            return self._interleave(ch, v.min(1), v.max(1), idx[:, 0], s0, xoff)
         if levels is None:
             levels = self.pyramid(ch)
         lvl = None
         for b, mn, mx in levels:
-            if b <= 2 * target:
+            if b <= spp:
                 lvl = (b, mn, mx)
         if lvl is None:
             return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
@@ -353,16 +358,23 @@ class AbfData:
         jb = min(ib // b + 1, (s0 + n) // b, len(mn))
         if jb <= ja:
             return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
-        return self._interleave(ch, mn[ja:jb], mx[ja:jb], np.arange(ja, jb) * b, b, s0, xoff)
+        mn, mx = mn[ja:jb], mx[ja:jb]
+        k = int(np.ceil(spp / b))  # 把这一级的 bin 再 k 个并一个，凑到 ≥ 1 像素
+        if k > 1:
+            m = -(-len(mn) // k)
+            pad = m * k - len(mn)
+            if pad:
+                mn = np.concatenate([mn, np.repeat(mn[-1:], pad)])
+                mx = np.concatenate([mx, np.repeat(mx[-1:], pad)])
+            mn, mx = mn.reshape(m, k).min(1), mx.reshape(m, k).max(1)
+        return self._interleave(ch, mn, mx, (ja + np.arange(len(mn)) * k) * b, s0, xoff)
 
-    def _interleave(self, ch, mn, mx, starts, b, s0, xoff):
+    def _interleave(self, ch, mn, mx, starts, s0, xoff):
         m = len(mn)
         y = np.empty(2 * m, dtype=np.float32)
         y[0::2] = self.scale(ch, mn)
         y[1::2] = self.scale(ch, mx)
-        xs = (starts - s0) / self.fs + xoff
-        x = np.empty(2 * m)
-        x[0::2], x[1::2] = xs, xs + b / (2 * self.fs)
+        x = np.repeat((np.asarray(starts) - s0) / self.fs + xoff, 2)
         return x, y
 
     def cmd(self, ch, sweep):
@@ -1151,6 +1163,58 @@ class VLines(pg.GraphicsObject):
             p.drawLine(QtCore.QPointF(x, r.top()), QtCore.QPointF(x, r.bottom()))
 
 
+class TagMarks(VLines):
+    """所有 tag 的竖线画在一个对象里（有的文件上千个 tag，一个 tag 一个 InfiniteLine 会让打开慢好几秒）。
+    视野里的 tag 不多时在顶部写注释；当前 tag 换颜色（同 Clampfit）。"""
+
+    MAX_LABELS = 40
+
+    def __init__(self, labels=True):
+        super().__init__(pg.mkPen("#8e44ad", width=1, style=QtCore.Qt.DotLine))
+        self._labels = labels
+        self._text = []
+        self._cur = None
+
+    def set_tags(self, xs, texts, current=None):
+        self._text = list(texts)
+        self._cur = current
+        self.set_x(xs)
+
+    def paint(self, p, *args):
+        r = self.viewRect()
+        if r is None or not len(self._x):
+            return
+        vis = np.flatnonzero((self._x >= r.left()) & (self._x <= r.right()))
+        if len(vis) > 3000:
+            return
+        for i in vis:
+            cur = i == self._cur
+            p.setPen(pg.mkPen("#e67e22" if cur else "#8e44ad", width=2 if cur else 1,
+                              style=QtCore.Qt.SolidLine if cur else QtCore.Qt.DotLine))
+            p.drawLine(QtCore.QPointF(self._x[i], r.top()), QtCore.QPointF(self._x[i], r.bottom()))
+        if not self._labels or len(vis) > self.MAX_LABELS:
+            return
+        tr = p.transform()
+        p.save()
+        p.resetTransform()
+        f = p.font()
+        f.setPixelSize(11)
+        p.setFont(f)
+        fm = QtGui.QFontMetrics(f)
+        top = min(tr.map(QtCore.QPointF(0, r.top())).y(), tr.map(QtCore.QPointF(0, r.bottom())).y())
+        for k, i in enumerate(vis):
+            text = str(self._text[i]) if i < len(self._text) else ""
+            if not text:
+                continue
+            pt = tr.map(QtCore.QPointF(self._x[i], 0))
+            box = QtCore.QRectF(pt.x() + 2, top + 4 + (k % 3) * (fm.height() + 3), fm.horizontalAdvance(text) + 6,
+                                fm.height() + 2)
+            p.fillRect(box, QtGui.QColor(255, 255, 255, 215))
+            p.setPen(QtGui.QColor("#e67e22" if i == self._cur else "#8e44ad"))
+            p.drawText(box, QtCore.Qt.AlignCenter, text)
+        p.restore()
+
+
 class CursorBarBox(pg.ViewBox):
     """绘图区上方的灰色 cursor 条：cursor 的三角手柄和编号在这里；右键 = cursor 菜单，双击 = cursor 属性。"""
 
@@ -1857,6 +1921,8 @@ class FileView(QtWidgets.QWidget):
 
         self._redraw_timer = QtCore.QTimer(self, singleShot=True, interval=0)
         self._redraw_timer.timeout.connect(self._redraw_curves)
+        self._approx_timer = QtCore.QTimer(self, singleShot=True, interval=300)
+        self._approx_timer.timeout.connect(self._redraw_curves)
         self._readout_timer = QtCore.QTimer(self, singleShot=True, interval=30)
         self._readout_timer.timeout.connect(self._update_readout)
 
@@ -2399,7 +2465,9 @@ class FileView(QtWidgets.QWidget):
             if not self.ch_checks[ch].isChecked():
                 continue
             off = self._offsets(ch, shown) if multi else {}
-            r = d.envelope(ch, s0, n, xoff, xa, xb, width)
+            r = d.envelope(ch, s0, n, xoff, xa, xb, width, block=False)
+            if d.approx:  # 大文件刚打开、金字塔还在后台建：先画抽样的样子，过一会儿再画准确的
+                self._approx_timer.start()
             if r is None:
                 self.curves[ch].setData([], [])
                 self.disp[ch] = (np.array([]), np.array([]))
@@ -2489,6 +2557,9 @@ class FileView(QtWidgets.QWidget):
                     self._fit_plot_y(ch)
             if self.show_cmd:
                 self._fit_cmd_y()
+        if getattr(self, "_refit_pending", False) and not self._approx_timer.isActive() and not self._hist:
+            self._refit_pending = False
+            QtCore.QTimer.singleShot(0, self._initial_fit_y)
 
     def _apply_pens(self):
         """Clampfit 配色：当前 sweep 红、其余黑；连续 / 拼接显示全黑。也可以换成按通道上色。"""
@@ -2545,27 +2616,24 @@ class FileView(QtWidgets.QWidget):
         return float((ts - sw) * a.sweepLengthSec)
 
     def _draw_tags(self):
-        for p, it in getattr(self, "tag_items", []):
-            p.removeItem(it)
-        self.tag_items = []
+        if not hasattr(self, "tag_marks"):
+            self.tag_marks = []
+            for j, p in enumerate(self.plots + [self.cmd_plot, self.ov_plot]):
+                m = TagMarks(labels=j == 0)
+                m.setZValue(5)
+                p.addItem(m, ignoreBounds=True)
+                self.tag_marks.append(m)
+        xs, texts, cur = [], [], None
         for i, c in enumerate(self.abf.tagComments):
             x = self._tag_x(i)
             if x is None:
                 continue
-            color = "#e67e22" if i == self._current_tag else "#8e44ad"  # 选中的 tag 换颜色（同 Clampfit）
-            for j, p in enumerate(self.plots + [self.cmd_plot]):
-                kw = {}
-                if j == 0:
-                    kw = dict(label=c, labelOpts=dict(position=0.92, color=color,
-                                                       fill=(255, 255, 255, 200), movable=False))
-                ln = pg.InfiniteLine(pos=x, angle=90, movable=False,
-                                     pen=pg.mkPen(color, width=1, style=QtCore.Qt.DotLine), **kw)
-                ln.setZValue(5)
-                p.addItem(ln)
-                self.tag_items.append((p, ln))
-            ln = pg.InfiniteLine(pos=x, angle=90, movable=False, pen=pg.mkPen("#8e44ad", width=1))
-            self.ov_plot.addItem(ln, ignoreBounds=True)
-            self.tag_items.append((self.ov_plot, ln))
+            if i == self._current_tag:
+                cur = len(xs)
+            xs.append(x)
+            texts.append(c)
+        for m in self.tag_marks:
+            m.set_tags(xs, texts, cur)
 
     # ------------------------------------------------------------ cursor
     def _init_cursors(self):
@@ -3454,6 +3522,8 @@ class FileView(QtWidgets.QWidget):
         self.fit_y()
         self._hist.clear()
         self._update_hist_actions()
+        # 还是抽样画的（大文件刚打开）：等准确的曲线出来再适配一次
+        self._refit_pending = self._approx_timer.isActive()
 
     def _apply_view(self, v):
         self._settle_timer.stop()
@@ -4356,7 +4426,7 @@ class FileView(QtWidgets.QWidget):
         dlg.show()
 
     def close_data(self):
-        for t in (self._redraw_timer, self._readout_timer, self._settle_timer, self._ov_timer):
+        for t in (self._redraw_timer, self._readout_timer, self._settle_timer, self._ov_timer, self._approx_timer):
             t.stop()
         self.data.close()
 
