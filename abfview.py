@@ -3684,6 +3684,9 @@ class FileView(QtWidgets.QWidget):
         else:
             ss = [self.sweep] if sweeps == 0 else self.shown_sweeps() if sweeps == 1 else range(d.sweep_count)
             segs = [(s, int(d.sweep_starts[s]), int(d.sweep_lens[s])) for s in ss]
+        span = sum(min(n, int((reg[1] - reg[0]) * d.fs) + 1) for _, _, n in segs)
+        if self._region_too_big(span * len(chans)):
+            return []
         name = os.path.basename(d.path)
         rows = []
         for s, s0, n in segs:
@@ -3779,6 +3782,19 @@ class FileView(QtWidgets.QWidget):
         if self.continuous or which == 1:
             return list(range(self.data.sweep_count))
         return self.shown_sweeps()
+
+    REGION_LIMIT = 40_000_000
+
+    def _region_too_big(self, n):
+        """统计 / 拟合 / 事件检测一次要读的点数上限（按 float64 算约 320 MB）。"""
+        if n <= self.REGION_LIMIT:
+            return False
+        msg = (f"要分析的区间太大（{n / 1e6:.0f} M 个点，上限 {self.REGION_LIMIT / 1e6:.0f} M）。"
+               "请把 cursor 区间缩小，或者只分析当前 sweep / 当前视野。")
+        self.status.emit(msg, 5000)
+        if not getattr(self.window(), "quiet_errors", False):
+            QtWidgets.QMessageBox.information(self, APP_NAME, msg)
+        return True
 
     def _too_big(self, n):
         if n * self.data.nch > 60_000_000:
@@ -3982,6 +3998,9 @@ class FileView(QtWidgets.QWidget):
         else:
             ss = [self.sweep] if sweeps == 0 else self.shown_sweeps() if sweeps == 1 else range(d.sweep_count)
             segs = [(s, int(d.sweep_starts[s]), int(d.sweep_lens[s])) for s in ss]
+        span = sum(min(n, int((t1 - t0) * d.fs) + 1) for _, _, n in segs)
+        if self._region_too_big(span * len(chans)):
+            return None
         name = os.path.basename(d.path)
         rows = []
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -4066,7 +4085,7 @@ class FileView(QtWidgets.QWidget):
         d = self.data
         ch = self.active_ch if ch is None else ch
         segs = self._region_segments(region, sweeps)
-        if segs is None:
+        if segs is None or self._region_too_big(sum(b - a for _, a, b in segs)):
             return None
         name = os.path.basename(d.path)
         rows, summary = [], []

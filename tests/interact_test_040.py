@@ -463,3 +463,14 @@ pdf = os.path.join(tempfile.mkdtemp(), "print.pdf")
 pr.setOutputFileName(pdf)
 w.print_view(pr)
 check("print to pdf", os.path.exists(pdf) and os.path.getsize(pdf) > 5000, f"{os.path.getsize(pdf) if os.path.exists(pdf) else 0}")
+
+# 区间太大时拒绝（不弹框：quiet_errors）
+w.quiet_errors = True
+_lim = abfview.FileView.REGION_LIMIT
+abfview.FileView.REGION_LIMIT = 10
+v._set_cursor(1, 0.0); v._set_cursor(2, v._x_extent()[1])
+check("region too big: stats refused", v.compute_statistics(0, 0, sweeps=0) == [])
+check("region too big: fit refused", v.compute_fit(0, 0, False, 0) is None)
+check("region too big: events refused", v.compute_events(0, 0, 1, 0.001, 0, 0) is None)
+abfview.FileView.REGION_LIMIT = _lim
+w.quiet_errors = False
