@@ -1481,7 +1481,8 @@ class CursorDialog(QtWidgets.QDialog):
         grid = QtWidgets.QGridLayout()
         self.radios, self.edits, self.modes = {}, {}, {}
         ntag = len(view.abf.tagComments)
-        for row, (kind, text) in enumerate(zip(self.KINDS, ("时间 (s)", "样点号", "Tag 编号"))):
+        self.xu, self.xk = view.xunit()
+        for row, (kind, text) in enumerate(zip(self.KINDS, (f"时间 ({self.xu})", "样点号", "Tag 编号"))):
             r = QtWidgets.QRadioButton(text)
             e = QtWidgets.QLineEdit()
             e.setValidator(QtGui.QDoubleValidator() if kind == "time" else QtGui.QIntValidator())
@@ -1521,7 +1522,7 @@ class CursorDialog(QtWidgets.QDialog):
             self.modes[kind].blockSignals(True)
             self.modes[kind].setCurrentIndex(0)
             self.modes[kind].blockSignals(False)
-        self.edits["time"].setText(f"{x:.6g}")
+        self.edits["time"].setText(f"{x * self.xk:.6g}")
         self.edits["sample"].setText(str(int(round(x * v.data.fs))))
         self.edits["tag"].setText(str(v._cursor_tag.get(k, 0) + 1))
 
@@ -1538,6 +1539,8 @@ class CursorDialog(QtWidgets.QDialog):
             amount = float(self.edits[kind].text())
         except ValueError:
             return None
+        if kind == "time":
+            amount /= self.xk  # 内部用秒
         return self.cursor(), kind, self.modes[kind].currentIndex() == 1, amount, self.keep.isChecked()
 
 
@@ -2329,7 +2332,8 @@ class FileView(QtWidgets.QWidget):
         for w in (self.x_min, self.x_max):
             w.setFixedWidth(95)
             w.returnPressed.connect(self.apply_x_range)
-        rl.addWidget(QtWidgets.QLabel("X (s)"), 0, 0)
+        self.x_unit_label = QtWidgets.QLabel(f"X ({self.xunit()[0]})")
+        rl.addWidget(self.x_unit_label, 0, 0)
         rl.addWidget(self.x_min, 0, 1)
         rl.addWidget(self.x_max, 0, 2)
         self.y_edits = []
@@ -2390,17 +2394,29 @@ class FileView(QtWidgets.QWidget):
         allp = self.plots + [self.cmd_plot]
         vis = self._visible_plot_items()
         last = vis[-1] if vis else None
+        u, k = self.xunit()
+        if hasattr(self, "x_unit_label"):
+            self.x_unit_label.setText(f"X ({u})")
+            self._sync_range_fields()
         for p in allp:
             ax = p.getAxis("bottom")
             ax.set_buttons_visible(p is last)
+            ax.setScale(k)  # 数据坐标一直是秒，只是刻度按 ms 显示
             if p is last:
                 ax.setStyle(showValues=True)
                 ax.setHeight(None)
-                ax.setLabel("Time (s)" + ("  [拼接]" if self.continuous and self.data.sweep_count > 1 else ""))
+                ax.setLabel(f"Time ({u})" + ("  [拼接]" if self.continuous and self.data.sweep_count > 1 else ""))
             else:
                 ax.setStyle(showValues=False)
                 ax.setLabel("")
                 ax.setHeight(6)
+
+    def xunit(self):
+        """X 显示单位（同 Clampfit）：sweep 显示、sweep 不超过 20 s 时用 ms，连续 / 拼接或长 sweep 用 s。
+        内部坐标一直是秒。返回 (单位, 秒→单位的倍数)。"""
+        if not self.continuous and self.data.max_sweep_len / self.data.fs <= 20:
+            return "ms", 1000.0
+        return "s", 1.0
 
     def _channel_visibility(self):
         for w, cb in zip(self.plot_widgets, self.ch_checks):
@@ -3262,9 +3278,10 @@ class FileView(QtWidgets.QWidget):
             cb.setChecked(val)
             form.addRow(cb)
             checks[key] = cb
-        x0, x1 = self.plots[0].vb.viewRange()[0]
+        xu, xk = self.xunit()
+        x0, x1 = (v * xk for v in self.plots[0].vb.viewRange()[0])
         e = {}
-        for key, label, lo, hi in [("x", "X (s)", x0, x1)] + [
+        for key, label, lo, hi in [("x", f"X ({xu})", x0, x1)] + [
                 (ch, f"{self.names[ch]} ({self.abf.adcUnits[ch]})", *p.vb.viewRange()[1]) for ch, p in enumerate(self.plots)]:
             a, b = QtWidgets.QLineEdit(f"{lo:.6g}"), QtWidgets.QLineEdit(f"{hi:.6g}")
             for w in (a, b):
@@ -3295,7 +3312,7 @@ class FileView(QtWidgets.QWidget):
             except ValueError:
                 continue
             if vb_ > va and (abs(va - lo) > 1e-12 * max(1, abs(lo)) or abs(vb_ - hi) > 1e-12 * max(1, abs(hi))):
-                ranges[key] = (va, vb_)
+                ranges[key] = (va / xk, vb_ / xk) if key == "x" else (va, vb_)
         if ranges:
             self.set_ranges(ranges)
 
@@ -3475,13 +3492,14 @@ class FileView(QtWidgets.QWidget):
             scene.showExportDialog()
 
     def _axis_range_dialog(self, ax, vb):
+        k = 1.0
         if ax == 0:
-            unit = "s"
+            unit, k = self.xunit()
         elif vb is self.cmd_plot.vb:
             unit = self.abf.dacUnits[0] if self.abf.dacUnits else ""
         else:
             unit = next(self.abf.adcUnits[ch] for ch, p in enumerate(self.plots) if p.vb is vb)
-        lo, hi = vb.viewRange()[ax]
+        lo, hi = (v * k for v in vb.viewRange()[ax])
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle(f"{'X' if ax == 0 else 'Y'} 轴范围")
         form = QtWidgets.QFormLayout(dlg)
@@ -3497,7 +3515,7 @@ class FileView(QtWidgets.QWidget):
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         try:
-            a, b = float(e_lo.text()), float(e_hi.text())
+            a, b = float(e_lo.text()) / k, float(e_hi.text()) / k
         except ValueError:
             return
         if b > a:
@@ -4271,8 +4289,9 @@ class FileView(QtWidgets.QWidget):
         if not keys:
             self.status.emit("还没有放 cursor", 2000)
             return
-        rows = [(f"Cursor {k}", f"{self.cursor_pos[k]:.6g}", fmt_time(self.cursor_pos[k])) for k in keys]
-        dlg = ListPickDialog("转到 cursor (Go to Cursor)", ["Cursor", "时间 (s)", ""], rows, multi=True, parent=self)
+        xu, xk = self.xunit()
+        rows = [(f"Cursor {k}", f"{self.cursor_pos[k] * xk:.6g}", fmt_time(self.cursor_pos[k])) for k in keys]
+        dlg = ListPickDialog("转到 cursor (Go to Cursor)", ["Cursor", f"时间 ({xu})", ""], rows, multi=True, parent=self)
         if dlg.exec() != QtWidgets.QDialog.Accepted or not dlg.rows():
             return
         self.show_cursors([keys[i] for i in dlg.rows()])
@@ -4386,7 +4405,8 @@ class FileView(QtWidgets.QWidget):
     @view_step
     def apply_x_range(self):
         try:
-            lo, hi = float(self.x_min.text()), float(self.x_max.text())
+            k = self.xunit()[1]
+            lo, hi = float(self.x_min.text()) / k, float(self.x_max.text()) / k
         except ValueError:
             return
         if hi > lo:
@@ -4407,8 +4427,9 @@ class FileView(QtWidgets.QWidget):
     def _sync_range_fields(self):
         x0, x1 = self.plots[0].vb.viewRange()[0]
         if not (self.x_min.hasFocus() or self.x_max.hasFocus()):
-            self.x_min.setText(f"{x0:.6g}")
-            self.x_max.setText(f"{x1:.6g}")
+            k = self.xunit()[1]
+            self.x_min.setText(f"{x0 * k:.6g}")
+            self.x_max.setText(f"{x1 * k:.6g}")
         for p, (lo_e, hi_e) in zip(self.plots, self.y_edits):
             if not (lo_e.hasFocus() or hi_e.hasFocus()):
                 y0, y1 = p.vb.viewRange()[1]
@@ -4450,9 +4471,11 @@ class FileView(QtWidgets.QWidget):
             ch = self.plots.index(p)
             u = self.abf.adcUnits[ch]
             v = self.data.value(ch, self._index_at(mp.x()))
-            self.status.emit(f"t = {mp.x():.6g} s    鼠标 Y = {mp.y():.5g} {u}    数据 = {fmt(v)} {u}", 0)
+            xu, xk = self.xunit()
+            self.status.emit(f"t = {mp.x() * xk:.6g} {xu}    鼠标 Y = {mp.y():.5g} {u}    数据 = {fmt(v)} {u}", 0)
         else:
-            self.status.emit(f"t = {mp.x():.6g} s    Cmd = {mp.y():.5g}", 0)
+            xu, xk = self.xunit()
+            self.status.emit(f"t = {mp.x() * xk:.6g} {xu}    Cmd = {mp.y():.5g}", 0)
 
     def show_header(self):
         dlg = QtWidgets.QDialog(self)

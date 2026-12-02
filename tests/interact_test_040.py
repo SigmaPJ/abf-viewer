@@ -474,3 +474,18 @@ check("region too big: fit refused", v.compute_fit(0, 0, False, 0) is None)
 check("region too big: events refused", v.compute_events(0, 0, 1, 0.001, 0, 0) is None)
 abfview.FileView.REGION_LIMIT = _lim
 w.quiet_errors = False
+
+# X 显示单位：episodic 用 ms（同 Clampfit），连续 / 拼接用 s；内部坐标不变
+ax_ = v._visible_plot_items()[-1].getAxis("bottom")
+if not v.continuous and d.max_sweep_len / d.fs <= 20:
+    check("x unit ms for sweeps", v.xunit() == ("ms", 1000.0) and ax_.scale == 1000.0 and "ms" in ax_.labelText, ax_.labelText)
+    v.fit_x()
+    x0v, x1v = xr()
+    v.x_min.setText(f"{x0v * 1000 + 10:g}"); v.x_max.setText(f"{x0v * 1000 + 50:g}")
+    v.apply_x_range()
+    check("X range field in ms", np.allclose(xr(), (x0v + 0.010, x0v + 0.050)), f"{xr()}")
+    v.undo_view()
+if d.sweep_count > 1:
+    v.toggle("cont")
+    check("x unit s when concatenated", v.xunit()[0] == "s" and v._visible_plot_items()[-1].getAxis("bottom").scale == 1.0)
+    v.toggle("cont")
