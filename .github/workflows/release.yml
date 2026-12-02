@@ -1,0 +1,60 @@
+name: Build macOS DMG
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15        # Apple Silicon (arm64)
+          - runner: macos-15-intel  # Intel (x86_64)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Get sample ABF files (from pyABF test data)
+        run: |
+          mkdir -p sample
+          for f in 16d05007_vc_tags.abf 14o08011_ic_pair.abf 16d22006_kim_gapfree.abf 05210017_vc_abf1.abf; do
+            curl -fsSL -o "sample/$f" "https://raw.githubusercontent.com/swharden/pyABF/main/data/abfs/$f"
+          done
+
+      - name: Self-test from source
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python abfview.py --selftest sample/*.abf
+
+      - name: Build app and DMG
+        run: bash packaging/build_macos.sh
+
+      - name: Self-test packaged app
+        run: '"dist/ABF Viewer.app/Contents/MacOS/ABF Viewer" --selftest sample/*.abf'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: dist/*.dmg
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.dmg

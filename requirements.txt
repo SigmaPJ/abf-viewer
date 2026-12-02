@@ -1,0 +1,4 @@
+pyabf>=2.3
+pyqtgraph>=0.13.7
+PySide6-Essentials>=6.6
+numpy
