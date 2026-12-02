@@ -53,6 +53,7 @@ HELP_TEXT = """\
   ⌘⇧] / ⌘⇧[     下一个 / 上一个标签页（也可 ⌃Tab）  ⌘1…⌘9  第 n 个标签页
   I             文件头信息      ⌘E  导出图片      ⌘C  复制图像（贴进 PPT / Word）
   P             显示 / 隐藏右侧信息面板
+  窗口菜单        标签页 / 层叠 / 平铺 / 上下排列 / 左右排列（几个文件并排对比）
 
 Sweep（照 Clampfit）
   . / ,         下一个 / 上一个 sweep（按不按 ⇧ 都行）；拼接显示时左右平移半屏
@@ -4349,6 +4350,154 @@ class FileView(QtWidgets.QWidget):
         self.data.close()
 
 
+# ================================================================ 多文档区
+class DocWindow(QtWidgets.QMdiSubWindow):
+    """一个文件一个子窗口。点关闭按钮时先交给主窗口处理（要释放数据），主窗口再真正关掉。"""
+
+    def __init__(self, area):
+        super().__init__()
+        self._area = area
+        self.allow_close = False
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+
+    def closeEvent(self, ev):
+        if self.allow_close:
+            return super().closeEvent(ev)
+        ev.ignore()
+        # 推迟一下：在 closeEvent 里面再 close() 同一个窗口会被 Qt 忽略
+        QtCore.QTimer.singleShot(0, self._request_close)
+
+    def _request_close(self):
+        i = self._area.indexOf(self.widget())
+        if i >= 0:
+            self._area.tabCloseRequested.emit(i)
+
+
+class DocArea(QtWidgets.QMdiArea):
+    """多文档区（Clampfit 每个文件一个分析窗口）：默认是标签页（Mac 习惯），窗口菜单里可以切换成
+    层叠 / 平铺 / 横排 / 竖排，方便几个文件并排对比。对外提供和 QTabWidget 一样的几个方法。"""
+
+    currentChanged = QtCore.Signal(int)
+    tabCloseRequested = QtCore.Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.setActivationOrder(QtWidgets.QMdiArea.CreationOrder)
+        self.setBackground(QtGui.QBrush(QtGui.QColor("#9aa1ab")))
+        self.set_mode("tabs")
+        self.subWindowActivated.connect(self._activated)
+
+    def _activated(self, sw):
+        if sw is not None:  # 整个程序失去焦点时会发 None，忽略
+            self.currentChanged.emit(self.currentIndex())
+
+    def _subs(self):
+        return self.subWindowList(QtWidgets.QMdiArea.CreationOrder)
+
+    def set_mode(self, mode):
+        self.mode = mode
+        if mode == "tabs":
+            self.setViewMode(QtWidgets.QMdiArea.TabbedView)
+            self.setDocumentMode(True)
+            self.setTabsClosable(True)
+            self.setTabsMovable(False)
+            for sw in self._subs():
+                sw.showMaximized()
+            return
+        self.setViewMode(QtWidgets.QMdiArea.SubWindowView)
+        subs = self._subs()
+        for sw in subs:
+            sw.showNormal()
+        if mode == "cascade":
+            self.cascadeSubWindows()
+        elif mode == "tile":
+            self.tileSubWindows()
+        elif subs:
+            r, n = self.viewport().rect(), len(subs)
+            for i, sw in enumerate(subs):
+                if mode == "rows":  # 上下排（每个占满宽度）
+                    h = r.height() // n
+                    sw.setGeometry(0, i * h, r.width(), h)
+                else:               # 左右排
+                    w_ = r.width() // n
+                    sw.setGeometry(i * w_, 0, w_, r.height())
+        cur = self.currentSubWindow()
+        if cur is not None:
+            self.setActiveSubWindow(cur)
+
+    # ---- QTabWidget 风格的接口
+    def count(self):
+        return len(self._subs())
+
+    def widget(self, i):
+        subs = self._subs()
+        return subs[i].widget() if 0 <= i < len(subs) else None
+
+    def indexOf(self, w):
+        for i, sw in enumerate(self._subs()):
+            if sw.widget() is w:
+                return i
+        return -1
+
+    def currentIndex(self):
+        sw = self.currentSubWindow()
+        subs = self._subs()
+        return subs.index(sw) if sw in subs else (0 if subs else -1)
+
+    def currentWidget(self):
+        return self.widget(self.currentIndex())
+
+    def setCurrentIndex(self, i):
+        subs = self._subs()
+        if 0 <= i < len(subs):
+            self.setActiveSubWindow(subs[i])
+            self.currentChanged.emit(i)
+
+    def setCurrentWidget(self, w):
+        self.setCurrentIndex(self.indexOf(w))
+
+    def addTab(self, w, title):
+        sw = DocWindow(self)
+        sw.setWidget(w)
+        sw.setWindowTitle(title)
+        self.addSubWindow(sw)
+        if self.mode == "tabs":
+            sw.showMaximized()
+        else:
+            sw.show()
+            sw.resize(max(self.viewport().width() * 3 // 4, 600), max(self.viewport().height() * 3 // 4, 400))
+        return self._subs().index(sw)
+
+    def replaceWidget(self, i, w, title):
+        """F8 换文件：同一个子窗口里换内容，位置和大小不变。返回旧的 widget。"""
+        sw = self._subs()[i]
+        old = sw.widget()
+        old.setParent(None)
+        sw.setWidget(w)
+        sw.setWindowTitle(title)
+        return old
+
+    def removeTab(self, i):
+        subs = self._subs()
+        if not 0 <= i < len(subs):
+            return
+        sw = subs[i]
+        w = sw.widget()
+        if w is not None:
+            w.setParent(None)  # 数据由主窗口释放
+        sw.allow_close = True
+        sw.close()
+
+    def tabText(self, i):
+        subs = self._subs()
+        return subs[i].windowTitle() if 0 <= i < len(subs) else ""
+
+    def setTabToolTip(self, i, tip):
+        subs = self._subs()
+        if 0 <= i < len(subs):
+            subs[i].setToolTip(tip)
+
+
 # ================================================================ 主窗口
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
@@ -4356,11 +4505,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.settings = QtCore.QSettings("jonway", "abfview")
         self.quiet_errors = False  # --selftest：出错打印到终端，不弹模态框卡住
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.setTabsClosable(True)
-        self.tabs.setMovable(True)
-        self.tabs.setElideMode(QtCore.Qt.ElideMiddle)
+        self.tabs = DocArea()
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self._tab_changed)
 
@@ -4372,6 +4517,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.addWidget(self.tabs)
         self.setCentralWidget(self.stack)
         self.setAcceptDrops(True)
+        mode = self.settings.value("window_mode", "tabs")
+        if mode in ("tabs", "cascade", "tile", "rows", "cols") and mode != "tabs":
+            self.tabs.set_mode(mode)
         self.results = None
         self.show_panel = self.settings.value("show_panel", "false") in (True, "true")
         self._build_menus()
@@ -4575,10 +4723,20 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction("下一个窗口", lambda: self._cycle_tab(+1))
         m.addAction("上一个窗口", lambda: self._cycle_tab(-1))
         m.addSeparator()
+        for mode, text in (("tabs", "标签页"), ("cascade", "层叠 (Cascade)"), ("tile", "平铺 (Tile)"),
+                           ("rows", "上下排列"), ("cols", "左右排列")):
+            a = m.addAction(text, lambda mode=mode: self.set_window_mode(mode))
+            a.setCheckable(True)
+            a.setChecked(self.tabs.mode == mode)
+        m.addSeparator()
         for i in range(self.tabs.count()):
             a = m.addAction(self.tabs.tabText(i), lambda i=i: self.tabs.setCurrentIndex(i))
             a.setCheckable(True)
             a.setChecked(i == self.tabs.currentIndex())
+
+    def set_window_mode(self, mode):
+        self.tabs.set_mode(mode)
+        self.settings.setValue("window_mode", mode)
 
     def toggle_panel(self):
         self.show_panel = not self.show_panel
@@ -4697,11 +4855,11 @@ class MainWindow(QtWidgets.QMainWindow):
         view = self._make_view(path, state=cur.state())
         if view is None:
             return
-        idx = self.tabs.currentIndex()
-        self.tabs.insertTab(idx, view, files[j])
+        idx = self.tabs.indexOf(cur)
+        self.tabs.replaceWidget(idx, view, files[j])
         self.tabs.setTabToolTip(idx, path)
         self.tabs.setCurrentIndex(idx)
-        self.tabs.removeTab(idx + 1)
+        self._tab_changed(idx)
         cur.close_data()
         cur.deleteLater()
         self.setFocus()

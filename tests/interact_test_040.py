@@ -413,3 +413,30 @@ check("analysis dialogs open", len(opened) - n0 == 6, f"{opened[n0:]}")
 w.results.close()
 w.activateWindow()
 QtTest.QTest.qWaitForWindowActive(w)
+
+# 多文档区：层叠 / 平铺、F8 换文件、子窗口关闭按钮
+nt = w.tabs.count()
+here = os.path.dirname(os.path.abspath(d.path))
+others = sorted(f for f in os.listdir(here) if f.lower().endswith(".abf") and f != os.path.basename(d.path))[:1]
+if others:
+    w.open_files([os.path.join(here, others[0])])
+    check("second file opened", w.tabs.count() == nt + 1)
+    for mode in ("tile", "cascade", "rows", "cols"):
+        w.set_window_mode(mode)
+        QtTest.QTest.qWait(50)
+        vis = [w.tabs.widget(i).isVisible() for i in range(w.tabs.count())]
+        check(f"window mode {mode}: all visible", all(vis), f"{vis}")
+    w.set_window_mode("tabs")
+    w.tabs.setCurrentIndex(w.tabs.count() - 1)
+    v2 = w.view()
+    p_before = v2.data.path
+    w.step_file(+1)
+    QtTest.QTest.qWait(50)
+    check("F8 replaces file in place", w.tabs.count() == nt + 1 and w.view().data.path != p_before
+          and w.view() is w.tabs.widget(w.tabs.count() - 1), f"{w.view().data.path}")
+    w.tabs._subs()[-1].close()  # 子窗口自己的关闭按钮
+    QtTest.QTest.qWait(50)
+    check("subwindow close button closes file", w.tabs.count() == nt)
+    w.tabs.setCurrentWidget(src)
+    check("back to first file", w.view() is src)
+    w.settings.setValue("window_mode", "tabs")

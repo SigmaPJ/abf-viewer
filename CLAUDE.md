@@ -28,6 +28,8 @@
 - 拟合：`fit_curve()` 用 variable projection（τ 固定时 A、C 线性最小二乘）+ 自带的 `_nelder_mead`，不依赖 scipy。
   结果窗口 `ResultsWindow` 分页（统计 / 拟合）。
 - 分析：`segment_stats()` 是纯函数（方便测）；`compute_statistics()` 生成结果行，`ResultsWindow` 显示；`average_trace()` 缓存平均。
+- `DocArea(QMdiArea)`：多文档区，对外是 QTabWidget 那套接口（count / widget / currentIndex / addTab / removeTab…），
+  所以 `MainWindow.tabs` 名字没改。`DocWindow.closeEvent` 先 ignore 再推迟交给 `close_tab`（要释放数据）；F8 用 `replaceWidget` 原地换。
 - `MainWindow`：菜单栏（文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，快捷键挂在 QAction 上，别名键用 `_alias` 的 QShortcut——
   同一个键不能既是菜单快捷键又是 QShortcut，否则两边都不触发）、`QTabWidget` 标签页、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
   Enter 不做成快捷键（会抢走输入框的回车），在 `keyPressEvent` 里处理。右侧信息面板默认隐藏（P），状态存 QSettings。
