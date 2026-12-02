@@ -101,6 +101,7 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
 分析
   ⌘⇧T            统计（cursor 之间的峰值、面积、上升时间、半高宽、斜率…），结果进结果窗口
   ⌘⇧F            拟合（单指数 / 双指数 / 直线，蓝色曲线），⌘⇧I  Quick I-V
+  ⌘⇧E            阈值检测（事件 / 动作电位计数，蓝色三角标峰），分析 ▸ 全点直方图、功率谱
   分析 ▸ …→ 新窗口   平均、基线校正、滤波、减对照（原文件不动）；文件 ▸ 导出 ATF / 存成 ABF（⌘S）
   分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
@@ -658,6 +659,59 @@ def fit_curve(t, y, func=0):
     sst = float(((y - y.mean()) ** 2).sum())
     p.update(sse=sse, r2=1 - sse / sst if sst > 0 else np.nan)
     return p, yf
+
+
+# ======================================================== 事件检测 / 直方图 / 功率谱
+EVENT_COLUMNS = ["文件", "Sweep", "通道", "事件 #", "越过阈值 (s)", "峰值时间 (s)", "峰值", "幅度（相对基线）",
+                 "半高宽 (ms)", "距上一个 (ms)"]
+EVENT_SUM_COLUMNS = ["文件", "Sweep", "通道", "事件数", "时长 (s)", "频率 (Hz)", "平均幅度", "平均半高宽 (ms)",
+                     "平均间隔 (ms)"]
+
+
+def detect_events(y, fs, threshold, baseline, direction=1, min_gap=0.001):
+    """Clampfit Threshold Search 的简化版：信号越过阈值算一个事件，回到阈值以下结束；
+    两个事件起点间隔小于 min_gap（秒）时后一个并进前一个。返回 [(起点, 峰值点, 半高宽点数)]（样点序号）。"""
+    z = (np.asarray(y, dtype=np.float64) - baseline) * direction
+    th = (threshold - baseline) * direction
+    above = z >= th
+    starts = np.flatnonzero(above[1:] & ~above[:-1]) + 1
+    ends = np.flatnonzero(~above[1:] & above[:-1]) + 1
+    gap = max(1, int(round(min_gap * fs)))
+    out, last = [], -10 ** 12
+    for st in starts:
+        if st - last < gap:
+            continue
+        k = np.searchsorted(ends, st)
+        en = int(ends[k]) if k < len(ends) else len(z)
+        pk = st + int(np.argmax(z[st:en]))
+        half = z[pk] / 2
+        l = pk
+        while l > 0 and z[l - 1] >= half:
+            l -= 1
+        r = pk
+        while r < len(z) - 1 and z[r + 1] >= half:
+            r += 1
+        out.append((int(st), int(pk), int(r - l + 1)))
+        last = st
+    return out
+
+
+def power_spectrum(y, fs, nseg=32):
+    """Welch 法功率谱密度（Hann 窗、50% 重叠），单位²/Hz。"""
+    y = np.asarray(y, dtype=np.float64)
+    y = y - y.mean()
+    n = len(y)
+    L = max(16, 1 << int(np.floor(np.log2(max(n // max(nseg // 2, 1), 16)))))
+    L = min(L, 1 << int(np.floor(np.log2(n)))) if n >= 16 else n
+    win = np.hanning(L)
+    step = L // 2
+    segs = [y[i:i + L] for i in range(0, n - L + 1, step)] or [np.pad(y, (0, L - n))]
+    acc = np.zeros(L // 2 + 1)
+    for sg in segs:
+        acc += np.abs(np.fft.rfft((sg - sg.mean()) * win)) ** 2
+    psd = acc / len(segs) / (fs * (win ** 2).sum())
+    psd[1:-1] *= 2
+    return np.fft.rfftfreq(L, 1 / fs), psd
 
 
 # ======================================================== 工具栏图标（自己画的，不用任何外部素材）
@@ -1608,13 +1662,17 @@ class QuickIVDialog(QtWidgets.QDialog):
 
 
 class GraphWindow(QtWidgets.QWidget):
-    """简单的图表窗口（Clampfit 的 Graph 窗口）：点 + 连线，可以复制数据 / 存 CSV / 导出图片。"""
+    """简单的图表窗口（Clampfit 的 Graph 窗口）：可以复制数据 / 存 CSV / 导出图片。
+    style: "points" 点 + 连线（I-V），"line" 折线（功率谱），"hist" 直方图（x 是 len(y)+1 个边界）。"""
 
-    def __init__(self, title, xlabel, ylabel, x, y, labels, parent=None):
+    def __init__(self, title, xlabel, ylabel, x, y, labels=None, parent=None, style="points", logx=False,
+                 logy=False, label_name="Sweep"):
         super().__init__(parent, QtCore.Qt.Window)
         self.setWindowTitle(title)
         self.resize(640, 520)
-        self.data = (xlabel, ylabel, list(x), list(y), list(labels))
+        x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        self.style = style
+        self.data = (xlabel, ylabel, x, y, list(labels) if labels is not None else None, label_name)
         lay = QtWidgets.QVBoxLayout(self)
         w = self.plot = pg.PlotWidget()
         w.setBackground("w")
@@ -1622,10 +1680,17 @@ class GraphWindow(QtWidgets.QWidget):
         p.showGrid(x=True, y=True, alpha=0.2)
         p.setLabel("bottom", xlabel)
         p.setLabel("left", ylabel)
-        p.addLine(x=0, pen=pg.mkPen("#999999"))
-        p.addLine(y=0, pen=pg.mkPen("#999999"))
-        p.plot(x, y, pen=pg.mkPen("#000000", width=1.5), symbol="s", symbolSize=7,
-               symbolBrush=SEL_COLOR, symbolPen=pg.mkPen("#000000"))
+        p.setLogMode(x=logx, y=logy)
+        if style == "points":
+            p.addLine(x=0, pen=pg.mkPen("#999999"))
+            p.addLine(y=0, pen=pg.mkPen("#999999"))
+            p.plot(x, y, pen=pg.mkPen("#000000", width=1.5), symbol="s", symbolSize=7,
+                   symbolBrush=SEL_COLOR, symbolPen=pg.mkPen("#000000"))
+        elif style == "hist":
+            p.plot(x, y, stepMode="center", fillLevel=0, pen=pg.mkPen("#000000", width=1),
+                   brush=pg.mkBrush(224, 0, 0, 90))
+        else:
+            p.plot(x, y, pen=pg.mkPen("#000000", width=1.2))
         lay.addWidget(w)
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("复制数据", self.copy), ("存成 CSV…", self.save_csv), ("导出图片…", self.export)):
@@ -1636,15 +1701,20 @@ class GraphWindow(QtWidgets.QWidget):
         lay.addLayout(row)
 
     def _text(self, sep="\t"):
-        xl, yl, x, y, lab = self.data
-        return "\n".join([sep.join(["Sweep", xl, yl])] + [sep.join([str(a), f"{b:.6g}", f"{c:.6g}"])
-                                                          for a, b, c in zip(lab, x, y)])
+        xl, yl, x, y, lab, ln = self.data
+        if self.style == "hist":
+            head = [f"{xl} 下界", f"{xl} 上界", yl]
+            rows = [[f"{x[i]:.6g}", f"{x[i + 1]:.6g}", f"{y[i]:.6g}"] for i in range(len(y))]
+        else:
+            head = ([ln] if lab is not None else []) + [xl, yl]
+            rows = [([str(lab[i])] if lab is not None else []) + [f"{x[i]:.6g}", f"{y[i]:.6g}"] for i in range(len(y))]
+        return "\n".join(sep.join(r) for r in [head] + rows)
 
     def copy(self):
         QtWidgets.QApplication.clipboard().setText(self._text())
 
     def save_csv(self):
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 CSV", "iv.csv", "CSV (*.csv)")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 CSV", "graph.csv", "CSV (*.csv)")
         if path:
             with open(path, "w", encoding="utf-8-sig") as f:
                 f.write(self._text(","))
@@ -1763,6 +1833,7 @@ class FileView(QtWidgets.QWidget):
         self._pen_key = None
         self.show_average = False
         self.fits = {}  # (通道, sweep 或 None) -> (t, 拟合曲线)
+        self.events = {}  # (通道, sweep 或 None) -> (峰值时间, 峰值)
         self.mouse_x = None
         self._last_pair = (1, 2)
         self._syncing = False
@@ -1878,7 +1949,7 @@ class FileView(QtWidgets.QWidget):
         self.plot_split.setStyleSheet("QSplitter::handle { background: #d0d3d8; }"
                                       "QSplitter::handle:hover { background: #8aa4c8; }")
         self.plot_widgets, self.plots, self.curves, self.ov_curves, self.avg_curves = [], [], [], [], []
-        self.fit_curves = []
+        self.fit_curves, self.event_marks = [], []
         for ch in range(d.nch):
             w, p = self._make_plot()
             ov = pg.PlotCurveItem(pen=pg.mkPen((150, 150, 150, 110), width=1))
@@ -1894,6 +1965,10 @@ class FileView(QtWidgets.QWidget):
             fc.setZValue(13)
             p.addItem(fc)
             self.fit_curves.append(fc)
+            em = pg.ScatterPlotItem(symbol="t", size=9, brush=pg.mkBrush("#1f6fe0"), pen=pg.mkPen("#0b3d91"))
+            em.setZValue(14)
+            p.addItem(em)
+            self.event_marks.append(em)
             if ch > 0:
                 p.setXLink(self.plots[0])
             self.plot_widgets.append(w)
@@ -2359,6 +2434,17 @@ class FileView(QtWidgets.QWidget):
                 self.fit_curves[ch].setData(np.concatenate(fx), np.concatenate(fy).astype(np.float32), connect="finite")
             else:
                 self.fit_curves[ch].setData([], [])
+            ex, ey = [], []
+            for s in ([None] if self.continuous else shown):
+                e = self.events.get((ch, s))
+                if e is not None and len(e[0]):
+                    m = (e[0] >= xa) & (e[0] <= xb)
+                    ex.append(e[0][m])
+                    ey.append(e[1][m] + np.float32(off.get(s, 0.0)))
+            if ex and sum(map(len, ex)):
+                self.event_marks[ch].setData(np.concatenate(ex), np.concatenate(ey))
+            else:
+                self.event_marks[ch].setData([], [])
             ac = self.avg_curves[ch]
             if multi and self.show_average:
                 r = env_from_array(self.average_trace(ch), 0.0, d.fs, xa, xb, width)
@@ -3259,8 +3345,9 @@ class FileView(QtWidgets.QWidget):
             m.addAction("转到 tag…", self.go_to_tag)
         m.addAction("统计… (Statistics)", self.statistics)
         m.addAction("拟合… (Fit)", self.fit_dialog)
-        if self.fits:
-            m.addAction("清除拟合曲线", self.clear_fits)
+        m.addAction("阈值检测… (Threshold Search)", self.event_dialog)
+        if self.fits or self.events:
+            m.addAction("清除拟合曲线 / 事件标记", self.clear_fits)
         m.addSeparator()
         a = m.addAction("上一视图（⌘Z）", self.undo_view)
         a.setEnabled(bool(self._hist))
@@ -3819,7 +3906,157 @@ class FileView(QtWidgets.QWidget):
 
     def clear_fits(self):
         self.fits.clear()
+        self.events.clear()
         self._redraw_curves()
+
+    def _region_segments(self, region, sweeps):
+        """分析区间：region 0 = 整条 sweep，1 = cursor 1–2，2 = 当前视野；返回 [(sweep, 起点, 终点)]（绝对样点）。"""
+        d, cp = self.data, self.cursor_pos
+        if region == 1 and (cp.get(1) is None or cp.get(2) is None):
+            self.status.emit("cursor 1–2 还没放好", 2500)
+            return None
+        if self.continuous:
+            segs = [(None, 0, d.npts)]
+        else:
+            ss = [self.sweep] if sweeps == 0 else self.shown_sweeps() if sweeps == 1 else range(d.sweep_count)
+            segs = [(s, int(d.sweep_starts[s]), int(d.sweep_lens[s])) for s in ss]
+        if region == 1:
+            t0, t1 = sorted((cp[1], cp[2]))
+        elif region == 2:
+            t0, t1 = self.plots[0].vb.viewRange()[0]
+        out = []
+        for s, s0, n in segs:
+            if region == 0:
+                out.append((s, s0, s0 + n))
+            else:
+                a = int(np.clip(round(t0 * d.fs), 0, n - 1))
+                b = int(np.clip(round(t1 * d.fs), 0, n - 1)) + 1
+                out.append((s, s0 + a, s0 + b))
+        return out
+
+    def event_dialog(self):
+        ch = self.active_ch
+        y = self.disp.get(ch, (None, np.array([])))[1]
+        if len(y):
+            med, lo, hi = float(np.median(y)), float(np.min(y)), float(np.max(y))
+        else:
+            med, lo, hi = 0.0, -1.0, 1.0
+        up = hi - med >= med - lo
+        thr = med + 0.5 * ((hi - med) if up else (lo - med))
+        unit = self.abf.adcUnits[ch]
+        dlg = FormDialog("阈值检测 (Threshold Search)", [
+            ("dir", "方向", _combo(["向上越过（如动作电位、外向电流）", "向下越过（如内向电流、mEPSC）"], 0 if up else 1)),
+            ("thr", f"阈值 ({unit})", _num(float(f"{thr:.4g}"))),
+            ("base", f"基线 ({unit})", _num(float(f"{med:.4g}"))),
+            ("gap", "最小间隔 (ms)", _num(1.0, 0, 1e6)),
+            ("region", "区间", _combo(["整条 sweep", "Cursor 1–2", "当前视野"])),
+            ("sweeps", "Sweep", _combo(["当前 sweep", "显示中的 sweep", "全部 sweep"], 1 if self._multi() else 0)),
+        ], f"通道：{self._axis_text(ch)}。阈值和基线默认按当前可见数据估的，幅度 = 峰值 − 基线。"
+           "事件的峰用蓝色三角标在图上；每个事件和每条 sweep 的汇总进结果窗口。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_events(o["thr"] if o["thr"] is not None else thr, o["base"] if o["base"] is not None else med,
+                                   1 if o["dir"] == 0 else -1, (o["gap"] or 0) / 1e3, o["region"], o["sweeps"])
+
+    def compute_events(self, threshold, baseline, direction=1, min_gap=0.001, region=0, sweeps=0, ch=None):
+        d = self.data
+        ch = self.active_ch if ch is None else ch
+        segs = self._region_segments(region, sweeps)
+        if segs is None:
+            return None
+        name = os.path.basename(d.path)
+        rows, summary = [], []
+        for s, a, b in segs:
+            s0 = 0 if s is None else int(d.sweep_starts[s])
+            y = d.scaled(ch, a, b)
+            ev = detect_events(y, d.fs, threshold, baseline, direction, min_gap)
+            pk_t = np.array([(a - s0 + e[1]) / d.fs for e in ev])
+            pk_v = np.array([float(y[e[1]]) for e in ev])
+            self.events[(ch, s)] = (pk_t, pk_v.astype(np.float32))
+            prev = None
+            amps, hws, gaps = [], [], []
+            for k, (st, pk, hw) in enumerate(ev):
+                t_st, t_pk = (a - s0 + st) / d.fs, (a - s0 + pk) / d.fs
+                amp = float(y[pk]) - baseline
+                gap_ms = (t_pk - prev) * 1e3 if prev is not None else "—"
+                rows.append([name, "—" if s is None else s + 1, self.names[ch], k + 1, t_st, t_pk, float(y[pk]), amp,
+                             hw / d.fs * 1e3, gap_ms])
+                amps.append(amp)
+                hws.append(hw / d.fs * 1e3)
+                if prev is not None:
+                    gaps.append(gap_ms)
+                prev = t_pk
+            dur = (b - a) / d.fs
+            summary.append([name, "—" if s is None else s + 1, self.names[ch], len(ev), dur, len(ev) / dur if dur else 0.0,
+                            float(np.mean(amps)) if amps else "—", float(np.mean(hws)) if hws else "—",
+                            float(np.mean(gaps)) if gaps else "—"])
+        self._redraw_curves()
+        if rows:
+            self._to_results(rows, "事件", EVENT_COLUMNS)
+        self._to_results(summary, "事件汇总", EVENT_SUM_COLUMNS)
+        self.status.emit(f"找到 {len(rows)} 个事件", 3000)
+        return rows, summary
+
+    def histogram_dialog(self):
+        dlg = FormDialog("全点直方图 (All-Points Histogram)", [
+            ("bins", "分组数", _num(200, 2, 100000)),
+            ("region", "区间", _combo(["整条 sweep", "Cursor 1–2", "当前视野"], 2)),
+            ("sweeps", "Sweep", _combo(["当前 sweep", "显示中的 sweep", "全部 sweep"], 1 if self._multi() else 0)),
+        ], f"通道：{self._axis_text(self.active_ch)}。单通道记录里常用来看电流的几个水平。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_histogram(int(o["bins"] or 200), o["region"], o["sweeps"])
+
+    def compute_histogram(self, bins=200, region=2, sweeps=0, show=True):
+        d, ch = self.data, self.active_ch
+        segs = self._region_segments(region, sweeps)
+        if not segs:
+            return None
+        n = sum(b - a for _, a, b in segs)
+        if self._too_big(n):
+            return None
+        y = np.concatenate([d.scaled(ch, a, b) for _, a, b in segs])
+        counts, edges = np.histogram(y[np.isfinite(y)], bins=max(2, bins))
+        if show:
+            self._show_graph(GraphWindow(f"全点直方图 — {os.path.basename(d.path)}", f"{self._axis_text(ch)}", "点数",
+                                         edges, counts, parent=self.window(), style="hist"))
+        return edges, counts
+
+    def spectrum_dialog(self):
+        dlg = FormDialog("功率谱 (Power Spectrum)", [
+            ("nseg", "分段平均数（Welch）", _num(32, 1, 10000)),
+            ("region", "区间", _combo(["整条 sweep", "Cursor 1–2", "当前视野"], 0)),
+            ("sweeps", "Sweep", _combo(["当前 sweep", "显示中的 sweep", "全部 sweep"], 0)),
+        ], f"通道：{self._axis_text(self.active_ch)}。Hann 窗、50% 重叠；多条 sweep 时对各条的谱取平均。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_spectrum(int(o["nseg"] or 32), o["region"], o["sweeps"])
+
+    def compute_spectrum(self, nseg=32, region=0, sweeps=0, show=True):
+        d, ch = self.data, self.active_ch
+        segs = self._region_segments(region, sweeps)
+        if not segs:
+            return None
+        if self._too_big(sum(b - a for _, a, b in segs)):
+            return None
+        spectra = [power_spectrum(d.scaled(ch, a, b), d.fs, nseg) for _, a, b in segs if b - a >= 16]
+        if not spectra:
+            return None
+        L = min(len(f) for f, _ in spectra)
+        f = spectra[0][0][:L]
+        psd = np.mean([p[:L] for _, p in spectra], axis=0)
+        if show:
+            u = self.abf.adcUnits[ch]
+            self._show_graph(GraphWindow(f"功率谱 — {os.path.basename(d.path)}", "频率 (Hz)", f"PSD ({u}²/Hz)",
+                                         f[1:], psd[1:], parent=self.window(), style="line", logx=True, logy=True))
+        return f, psd
+
+    def _show_graph(self, win):
+        win.show()
+        self._graphs = [g for g in getattr(self, "_graphs", []) if g.isVisible()] + [win]
 
     def _set_average(self, on):
         self.show_average = on
@@ -4255,7 +4492,11 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "统计 (Statistics)…", v("statistics"), "Ctrl+Shift+T")
         act(m, "Quick I-V (Quick Graph)…", v("quick_iv"), "Ctrl+Shift+I")
         act(m, "拟合 (Fit)…", v("fit_dialog"), "Ctrl+Shift+F")
-        act(m, "清除拟合曲线", v("clear_fits"))
+        act(m, "阈值检测 (Threshold Search)…", v("event_dialog"), "Ctrl+Shift+E")
+        act(m, "清除拟合曲线 / 事件标记", v("clear_fits"))
+        m.addSeparator()
+        act(m, "全点直方图 (Histogram)…", v("histogram_dialog"))
+        act(m, "功率谱 (Power Spectrum)…", v("spectrum_dialog"))
         act(m, "叠加 sweep 的平均曲线（绿色）", v("toggle_average"), check=lambda w: w.show_average)
         m.addSeparator()
         act(m, "平均 sweep → 新窗口 (Average Traces)", v("average_to_window"))

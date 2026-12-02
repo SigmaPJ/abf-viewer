@@ -381,3 +381,35 @@ p_, _ = abfview.fit_curve(tt, 4 * np.exp(-tt / 0.03) + 1, 0)
 check("fit_curve single exp", abs(p_["tau1"] - 30) < 0.1 and abs(p_["A1"] - 4) < 1e-3 and abs(p_["C"] - 1) < 1e-3, f"{p_}")
 p_, _ = abfview.fit_curve(tt, 4 * np.exp(-tt / 0.005) + 2 * np.exp(-tt / 0.1) - 1, 1)
 check("fit_curve double exp", abs(p_["tau1"] - 5) < 0.1 and abs(p_["tau2"] - 100) < 2, f"{p_}")
+
+# 阈值检测 / 直方图 / 功率谱
+for _cls in (abfview.FormDialog,):
+    _cls.exec = lambda self, *a: (opened.append(self.windowTitle()), 0)[1]
+v.fit_x()
+ch = v.active_ch
+y_ = d.scaled(ch, int(d.sweep_starts[v.sweep]), int(d.sweep_starts[v.sweep] + d.sweep_lens[v.sweep]))
+med = float(np.median(y_)); hi = float(np.max(y_))
+thr = med + 0.5 * (hi - med)
+res = v.compute_events(thr, med, 1, 0.001, region=0, sweeps=0)
+ev_ref = abfview.detect_events(y_, d.fs, thr, med, 1, 0.001)
+check("events found", res is not None and len(res[0]) == len(ev_ref) and len(ev_ref) >= 1, f"{len(ev_ref)}")
+check("event markers drawn", v.event_marks[ch].getData()[0] is not None and len(v.event_marks[ch].getData()[0]) >= 1)
+check("event peak is max above threshold", all(y_[e[1]] >= thr for e in ev_ref))
+check("event summary sheet", "事件汇总" in w.results.sheets)
+v.clear_fits()
+check("clear events", not v.events and len(v.event_marks[ch].getData()[0]) == 0)
+edges, counts = v.compute_histogram(50, 0, 0, show=True)
+check("histogram counts", counts.sum() == len(y_) and len(edges) == 51)
+fq, psd = v.compute_spectrum(8, 0, 0, show=True)
+check("spectrum", len(fq) == len(psd) and np.all(psd >= 0) and fq[-1] <= d.fs / 2 + 1e-9)
+# Parseval：PSD 积分 ≈ 方差
+var = np.var(y_.astype(np.float64))
+check("spectrum ~ variance", 0.5 * var < np.trapezoid(psd, fq) < 1.6 * var, f"{np.trapezoid(psd, fq)} vs {var}")
+for g in list(getattr(v, "_graphs", [])):
+    g.close()
+n0 = len(opened)
+v.event_dialog(); v.histogram_dialog(); v.spectrum_dialog(); v.adjust_baseline(); v.filter_dialog(); v.fit_dialog()
+check("analysis dialogs open", len(opened) - n0 == 6, f"{opened[n0:]}")
+w.results.close()
+w.activateWindow()
+QtTest.QTest.qWaitForWindowActive(w)

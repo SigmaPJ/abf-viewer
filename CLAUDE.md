@@ -70,6 +70,6 @@ Go to Cursor、Go to Tag、窗口属性、统计 + 结果窗口、平均 sweep�
 ## 可以继续做
 
 - 真正的 Continuous 显示（episodic 文件按真实时间、sweep 之间留空），现在的“拼接”是 Concatenated。
-- Analyze 菜单的其余部分：Event Detection、Histogram、Power Spectrum；Fit 现在只有单 / 双指数和直线。
+- Analyze 菜单的其余部分：模板匹配的事件检测（现在只有阈值检测 `detect_events`）、更多拟合函数（Boltzmann 等）。
 - 交互测试：`QT_QPA_PLATFORM=offscreen python tests/interact_test.py . <file.abf> [<big.abf>]`（QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速；
   新功能的用例在 `tests/interact_test_040.py`，在同一个命名空间里 exec）。测试会读写真实的 QSettings（`jonway/abfview`）。
