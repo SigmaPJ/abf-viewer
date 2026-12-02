@@ -17,6 +17,9 @@
   选择 sweep（`3,10..13,15`），错开排列（Distribute Traces），拼接显示带分隔线，⇧PgUp/PgDn 切换当前通道
 - **照搬 Clampfit 的 cursor 操作**：数字键选中 cursor，←→ / ⇧←→ / ⌘←→ 按像素 / 20 像素 / 样点移动，cursor 数值框，
   Cursor 属性（按时间 / 样点号 / tag 移动，F4 重复），转到 cursor / 转到 tag
+- **Analyze 菜单**：Quick I-V（每条 sweep 一个点，Y = cursor 之间的峰值 / 平均，X = 命令电压），
+  平均 sweep、基线校正、滤波（Gaussian 低通 / 高通、Boxcar）、减对照——结果都开在新窗口里，原文件不动；
+  导出 ATF（Clampfit 文本格式）、存成 ABF（单通道）
 - **统计和平均**：cursor 之间的峰值、反向峰、平均、标准差、面积、10–90 上升时间、半高宽、最大上升 / 衰减斜率，
   结果进结果窗口（可复制、存 CSV）；叠加 sweep 的平均曲线，可存 CSV
 - **照搬 Clampfit 的缩放习惯**：在坐标轴上拖出一段 = 放大到这段，⌘+拖动绘图区 = 区域缩放，坐标轴上的 ▲▼ ◀▶ 按钮，
@@ -70,7 +73,8 @@
 | 移动选中的 cursor：1 像素 / 20 像素 / 1 个样点 | ← → / ⇧← ⇧→ / ⌘← ⌘→ |
 | 取消选中 cursor / 重复相对移动 | Esc / F4、⇧F4 |
 | 显示 / 隐藏 cursor 竖线 | 0 或 K |
-| 统计 / 复制 cursor 读数 / 复制图像 | ⌘⇧T / ⇧⌘C / ⌘C |
+| 统计 / Quick I-V / 复制 cursor 读数 / 复制图像 | ⌘⇧T / ⌘⇧I / ⇧⌘C / ⌘C |
+| 存成 ABF（当前通道） / 导出图片 | ⌘S / ⌘E |
 | 下一个 / 上一个 tag / 转到 tag | G / ⇧G / ⌘⇧G |
 | ABF 头信息 / 帮助 | I / H |
 

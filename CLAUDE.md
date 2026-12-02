@@ -22,6 +22,9 @@
   `dist` = Distribute Traces 每个通道的间距（只影响显示）；`active_ch` = 当前通道（信号栏深灰，键盘 Y 缩放 / 平移、缩略图、统计默认用它）。
 - Cursor（0.4.0）：每根 cursor 有一组 InfiniteLine（cursor 条里带三角 marker 的一根 + 每个绘图区一根，绘图区里的带 InfLineLabel 做数值框）。
   `active_cursor` = 有焦点的 cursor（方向键移动），Esc / 单击绘图区取消。`CursorDialog` = Move To，`_last_move` 给 F4。
+- `DerivedData(AbfData)`：分析结果放内存（float32，gain=1），平均 / 基线校正 / 滤波 / 减对照都生成它，`MainWindow.open_data()` 开新标签页。
+  `write_abf1()` 自己写 ABF1（int16，缩放按数据范围；pyabf 读不了 float ABF1），`write_atf()` 写 ATF。
+- `AbfData.close()`：后台线程还在建金字塔时不能关 memmap（会段错误），交给线程结束时关。
 - 分析：`segment_stats()` 是纯函数（方便测）；`compute_statistics()` 生成结果行，`ResultsWindow` 显示；`average_trace()` 缓存平均。
 - `MainWindow`：菜单栏（文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，快捷键挂在 QAction 上，别名键用 `_alias` 的 QShortcut——
   同一个键不能既是菜单快捷键又是 QShortcut，否则两边都不触发）、`QTabWidget` 标签页、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
@@ -65,5 +68,6 @@ Go to Cursor、Go to Tag、窗口属性、统计 + 结果窗口、平均 sweep�
 ## 可以继续做
 
 - 真正的 Continuous 显示（episodic 文件按真实时间、sweep 之间留空），现在的“拼接”是 Concatenated。
-- Analyze 菜单的其余部分：Adjust Baseline、Filter、Subtract Control、Quick I-V、Fit、Event Detection、Histogram、Power Spectrum。
-- 交互测试在 scratchpad 的 `interact_test.py` + `interact_test_040.py`（用 QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速）。
+- Analyze 菜单的其余部分：Fit、Event Detection、Histogram、Power Spectrum。
+- 交互测试：`QT_QPA_PLATFORM=offscreen python tests/interact_test.py . <file.abf> [<big.abf>]`（QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速；
+  新功能的用例在 `tests/interact_test_040.py`，在同一个命名空间里 exec）。测试会读写真实的 QSettings（`jonway/abfview`）。

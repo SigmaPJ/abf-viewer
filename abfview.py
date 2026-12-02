@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import threading
+import types
 
 import numpy as np
 import pyabf
@@ -212,11 +213,23 @@ class AbfData:
         self._pyr = {}
         self._pyr_lock = threading.Lock()
         self._cmd = {}
+        self._closed = False
+        self._thread = None
         if total > 200_000:
-            threading.Thread(target=self._build_all, daemon=True).start()
+            self._thread = threading.Thread(target=self._build_all, daemon=True)
+            self._thread.start()
 
     # ------------------------------------------------------------------
     def close(self):
+        # 后台线程还在读 memmap 的时候不能关，否则线程里直接段错误（关标签页 / F8 连按时会碰到）；
+        # 交给线程读完当前通道后自己关
+        self._closed = True
+        t = getattr(self, "_thread", None)
+        if t is not None and t.is_alive():
+            return
+        self._close_mmap()
+
+    def _close_mmap(self):
         try:
             self.raw._mmap.close()
         except Exception:
@@ -285,10 +298,14 @@ class AbfData:
 
     def _build_all(self):
         for ch in range(self.nch):
+            if self._closed:
+                break
             try:
                 self.pyramid(ch)
             except Exception:
-                return
+                break
+        if self._closed:
+            self._close_mmap()
 
     def envelope(self, ch, s0, n, xoff, xa, xb, width):
         """数据区间 [s0, s0+n) 中可见部分 [xa, xb] 的显示数组（x 从 xoff 开始）。"""
@@ -375,6 +392,138 @@ def magnifier_cursor():
         p.end()
         _MAGNIFIER = QtGui.QCursor(pm, 8, 8)
     return _MAGNIFIER
+
+
+class DerivedData(AbfData):
+    """分析结果（平均、基线校正、滤波、减对照）：数据放在内存里（float32），接口和 AbfData 一样，
+    在新标签页里打开，原文件不动（Clampfit 的这些命令会直接改数据，这里更保守）。"""
+
+    HEADER_ATTRS = ("adcNames", "adcUnits", "dacUnits", "tagComments", "tagTimesSec", "tagSweeps",
+                    "sweepLengthSec", "abfDateTimeString", "abfVersionString", "protocol", "nOperationMode",
+                    "_tagSection")
+
+    def __init__(self, src, raw, lens, label, cmd_map=None, keep_tags=True):
+        self.source = src
+        self.label = label
+        self.path = f"{src.path} [{label}]"
+        a = self.abf = types.SimpleNamespace(**{k: getattr(src.abf, k, None) for k in self.HEADER_ATTRS})
+        self.fs, self.nch = src.fs, src.nch
+        self.raw = np.ascontiguousarray(raw, dtype=np.float32)
+        self.npts = len(self.raw)
+        self.gain, self.offset = np.ones(self.nch), np.zeros(self.nch)
+        self.sweep_lens = np.asarray(lens, dtype=np.int64)
+        self.sweep_starts = np.concatenate([[0], np.cumsum(self.sweep_lens)[:-1]]).astype(np.int64)
+        self.sweep_count = len(self.sweep_lens)
+        self.max_sweep_len = int(self.sweep_lens.max())
+        a.sweepLengthSec = self.max_sweep_len / self.fs
+        if not keep_tags:
+            a.tagComments, a.tagTimesSec, a.tagSweeps, a._tagSection = [], [], [], None
+        a.headerText = f"{label}（由 {os.path.basename(src.path)} 计算，未保存）\n\n" + getattr(src.abf, "headerText", "")
+        self._cmd_map = cmd_map or {}
+        self._pyr, self._pyr_lock, self._cmd = {}, threading.Lock(), {}
+        self._closed, self._thread = False, None
+        if self.npts > 200_000:
+            self._thread = threading.Thread(target=self._build_all, daemon=True)
+            self._thread.start()
+
+    def _close_mmap(self):
+        pass  # 数据在内存里
+
+    def cmd(self, ch, sweep):
+        s = self._cmd_map.get(sweep)
+        return None if s is None else self.source.cmd(ch, s)
+
+    def sweep_array(self, ch, s):
+        s0 = int(self.sweep_starts[s])
+        return self.raw[s0:s0 + int(self.sweep_lens[s]), ch]
+
+
+def gaussian_lowpass(y, fs, fc):
+    """Gaussian 低通（和 Clampfit / Colquhoun 的定义一样：σ = 0.1325 / fc）。长核用 FFT 卷积。"""
+    sigma = 0.1325 / fc * fs
+    if sigma < 0.3:
+        return np.asarray(y, dtype=np.float32)
+    half = int(np.ceil(4 * sigma))
+    k = np.exp(-0.5 * (np.arange(-half, half + 1) / sigma) ** 2)
+    k /= k.sum()
+    y = np.asarray(y, dtype=np.float64)
+    yp = np.concatenate([np.full(half, y[0]), y, np.full(half, y[-1])])  # 两端按端点值延伸，避免边缘塌下去
+    if len(k) < 64:
+        out = np.convolve(yp, k, mode="valid")
+    else:
+        n = len(yp) + len(k) - 1
+        nfft = 1 << (n - 1).bit_length()
+        out = np.fft.irfft(np.fft.rfft(yp, nfft) * np.fft.rfft(k, nfft), nfft)[len(k) - 1:len(yp)]
+    return out.astype(np.float32)
+
+
+def boxcar(y, n):
+    """滑动平均（Clampfit 的 Boxcar），n 个点。"""
+    n = max(1, int(n))
+    if n == 1:
+        return np.asarray(y, dtype=np.float32)
+    y = np.asarray(y, dtype=np.float64)
+    h = n // 2
+    yp = np.concatenate([np.full(h, y[0]), y, np.full(n - 1 - h, y[-1])])
+    c = np.concatenate([[0.0], np.cumsum(yp)])
+    return ((c[n:] - c[:-n]) / n).astype(np.float32)
+
+
+def write_abf1(path, sweeps, fs, units="pA"):
+    """写单通道 ABF1（episodic，int16）。头部字段位置照 pyabf.abfWriter.writeABF1（MIT）；
+    不同的是缩放系数和偏移按数据范围算（误差 ≈ 范围 / 60000，pyabf 那个按 10 的幂取，精度可能差 10 倍），
+    头部留足 16 块并把 telegraph 关掉，数据用 numpy 一次写出。sweeps: (sweep 数, 每条点数)。"""
+    import struct
+    sweeps = np.asarray(sweeps, dtype=np.float64)
+    count, per = sweeps.shape
+    total = count * per
+    lo, hi = (float(sweeps.min()), float(sweeps.max())) if total else (0.0, 0.0)
+    offset = (lo + hi) / 2
+    gain = max((hi - lo) / 2 / 32000, 1e-12)              # 每个 LSB 代表多少单位
+    adc_range, resolution = 10.0, 2 ** 15
+    scale = adc_range / resolution / gain                  # pyabf：gain = range / resolution / scale
+    blocks = 16
+    head = bytearray(blocks * 512)
+    struct.pack_into("4s", head, 0, b"ABF ")
+    struct.pack_into("f", head, 4, 1.83)
+    struct.pack_into("h", head, 8, 5)            # nOperationMode：episodic
+    struct.pack_into("i", head, 10, total)       # lActualAcqLength
+    struct.pack_into("i", head, 16, count)       # lActualEpisodes
+    struct.pack_into("i", head, 40, blocks)      # lDataSectionPtr（以 512 字节块计）
+    struct.pack_into("h", head, 100, 0)          # nDataFormat：0 = int16
+    struct.pack_into("h", head, 120, 1)          # nADCNumChannels
+    struct.pack_into("f", head, 122, 1e6 / fs)   # fADCSampleInterval (µs)
+    struct.pack_into("i", head, 138, per)        # lNumSamplesPerEpisode
+    struct.pack_into("i", head, 252, resolution)  # lADCResolution
+    struct.pack_into("f", head, 244, adc_range)  # fADCRange
+    unit = units.encode("latin-1", "replace")[:8].ljust(8)
+    for i in range(16):
+        struct.pack_into("f", head, 922 + i * 4, scale)    # fInstrumentScaleFactor
+        struct.pack_into("f", head, 986 + i * 4, offset)   # fInstrumentOffset
+        struct.pack_into("f", head, 1050 + i * 4, 1.0)     # fSignalGain
+        struct.pack_into("f", head, 730 + i * 4, 1.0)      # fADCProgrammableGain
+        struct.pack_into("8s", head, 602 + i * 8, unit)
+        struct.pack_into("h", head, 4512 + i * 2, 0)       # nTelegraphEnable
+    # 用写进文件的 float32 系数反算，保证读回来的缩放和这里一致
+    g32 = np.float32(adc_range) / np.float32(resolution) / np.float32(scale)
+    raw = np.clip(np.round((sweeps - np.float32(offset)) / g32), -32768, 32767).astype("<i2")
+    with open(path, "wb") as f:
+        f.write(head)
+        f.write(raw.tobytes())
+        f.write(bytes((-total * 2) % 512))
+
+
+def write_atf(path, columns, titles, comment=""):
+    """Axon Text File（ATF 1.0，Clampfit 能直接打开）。columns: 等长的一组数组。"""
+    with open(path, "w", encoding="latin-1", errors="replace", newline="\r\n") as f:
+        f.write("ATF\t1.0\n")
+        f.write(f"2\t{len(columns)}\n")
+        f.write('"AcquisitionMode=Episodic Stimulation"\n')
+        f.write(f'"Comment={comment}"\n')
+        f.write("\t".join(f'"{t}"' for t in titles) + "\n")
+        arr = np.column_stack(columns)
+        for row in arr:
+            f.write("\t".join("" if not np.isfinite(v) else f"{v:.7g}" for v in row) + "\n")
 
 
 # ======================================================== cursor 之间的统计
@@ -1385,6 +1534,54 @@ class GraphWindow(QtWidgets.QWidget):
         scene = self.plot.scene()
         scene.contextMenuItem = self.plot.getPlotItem().vb
         scene.showExportDialog()
+
+
+class FormDialog(QtWidgets.QDialog):
+    """小表单：fields = [(key, label, widget)]，values() 取回 {key: 值}。"""
+
+    def __init__(self, title, fields, note="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        form = QtWidgets.QFormLayout(self)
+        self.fields = {}
+        for key, label, wdg in fields:
+            form.addRow(label, wdg)
+            self.fields[key] = wdg
+        if note:
+            lab = QtWidgets.QLabel(note)
+            lab.setWordWrap(True)
+            lab.setStyleSheet("color: #777; font-size: 11px;")
+            form.addRow(lab)
+        _button_box(self, form)
+
+    def values(self):
+        out = {}
+        for k, w in self.fields.items():
+            if isinstance(w, QtWidgets.QComboBox):
+                out[k] = w.currentIndex()
+            elif isinstance(w, QtWidgets.QAbstractSpinBox):
+                out[k] = w.value()
+            elif isinstance(w, QtWidgets.QCheckBox):
+                out[k] = w.isChecked()
+            else:
+                try:
+                    out[k] = float(w.text())
+                except ValueError:
+                    out[k] = None
+        return out
+
+
+def _combo(items, index=0):
+    c = QtWidgets.QComboBox()
+    c.addItems(items)
+    c.setCurrentIndex(index)
+    return c
+
+
+def _num(value, lo=-1e12, hi=1e12):
+    e = QtWidgets.QLineEdit(f"{value:g}")
+    e.setValidator(QtGui.QDoubleValidator(lo, hi, 9))
+    return e
 
 
 # ============================================================ 单个文件视图
@@ -3235,6 +3432,197 @@ class FileView(QtWidgets.QWidget):
         title = f"I-V — {os.path.basename(d.path)}"
         return title, xl, yl, xs, ys, labs
 
+    # ------------------------------------------------------------ 生成新窗口的分析（原数据不动）
+    def _open_derived(self, raw, lens, label, cmd_map=None, keep_tags=True):
+        # tag 的 sweep 编号是按原文件算的，只取了部分 sweep 时就不带 tag 了
+        keep_tags = keep_tags and len(lens) == self.data.sweep_count
+        data = DerivedData(self.data, raw, lens, label, cmd_map=cmd_map, keep_tags=keep_tags)
+        win = self.window()
+        if hasattr(win, "open_data"):
+            win.open_data(data)
+        return data
+
+    def _work_sweeps(self, which):
+        """0 = 显示中的，1 = 全部。拼接 / 连续显示时按全部 sweep。"""
+        if self.continuous or which == 1:
+            return list(range(self.data.sweep_count))
+        return self.shown_sweeps()
+
+    def _too_big(self, n):
+        if n * self.data.nch > 60_000_000:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "数据太大（超过 6000 万个点），先用“选择 sweep”挑一部分再做。")
+            return True
+        return False
+
+    def average_to_window(self):
+        """Clampfit 的 Average Traces：显示中的 sweep 逐点平均，结果在新窗口（按最短的 sweep 截齐）。"""
+        shown = self.shown_sweeps() if self._multi() else list(np.flatnonzero(self.sweep_sel))
+        if len(shown) < 2:
+            self.status.emit("至少要两条 sweep：先 Enter / O 叠加，或者“选择 sweep…”", 3000)
+            return None
+        d = self.data
+        n = int(min(d.sweep_lens[shown]))
+        out = np.zeros((n, d.nch), dtype=np.float64)
+        for s in shown:
+            s0 = int(d.sweep_starts[s])
+            out += d.raw[s0:s0 + n].astype(np.float64)
+        out = out / len(shown) * d.gain + d.offset
+        return self._open_derived(out, [n], f"平均 {len(shown)} 条: {format_sweep_list(shown)}",
+                                  cmd_map={0: shown[0]}, keep_tags=False)
+
+    def adjust_baseline(self):
+        placed = {k for k, v in self.cursor_pos.items() if v is not None}
+        dlg = FormDialog("基线校正 (Adjust Baseline)", [
+            ("method", "减去", _combo(["Cursor 1–2 之间的平均", "Cursor 3–4 之间的平均", "整条 sweep 的平均", "固定值"],
+                                    1 if {3, 4} <= placed else 0)),
+            ("value", "固定值", _num(0.0)),
+            ("sweeps", "Sweep", _combo(["显示中的 sweep", "全部 sweep"], 1 if self.continuous else 0)),
+        ], "每条 sweep、每个通道分别减去自己的基线。结果在新窗口里，原文件不变。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_baseline(o["method"], o["value"] or 0.0, o["sweeps"])
+
+    def compute_baseline(self, method, value=0.0, sweeps=0):
+        d, cp = self.data, self.cursor_pos
+        pair = {0: (1, 2), 1: (3, 4)}.get(method)
+        if pair and (cp.get(pair[0]) is None or cp.get(pair[1]) is None):
+            self.status.emit("这对 cursor 还没放好", 2500)
+            return None
+        ss = self._work_sweeps(sweeps)
+        lens = d.sweep_lens[ss]
+        if self._too_big(int(lens.sum())):
+            return None
+        out = np.empty((int(lens.sum()), d.nch), dtype=np.float32)
+        pos = 0
+        for s in ss:
+            s0, n = int(d.sweep_starts[s]), int(d.sweep_lens[s])
+            seg = d.raw[s0:s0 + n].astype(np.float64) * d.gain + d.offset
+            if pair:
+                a, b = sorted(int(np.clip(round(cp[k] * d.fs), 0, n - 1)) for k in pair)
+                base = seg[a:b + 1].mean(0)
+            elif method == 2:
+                base = seg.mean(0)
+            else:
+                base = np.full(d.nch, value)
+            out[pos:pos + n] = seg - base
+            pos += n
+        label = ("基线校正: " + ["cursor 1–2", "cursor 3–4", "sweep 平均", f"−{value:g}"][method])
+        return self._open_derived(out, lens, label, cmd_map=dict(enumerate(ss)))
+
+    def filter_dialog(self):
+        d = self.data
+        dlg = FormDialog("滤波 (Filter)", [
+            ("kind", "类型", _combo(["Gaussian 低通", "Gaussian 高通（原始 − 低通）", "Boxcar 滑动平均"])),
+            ("fc", "截止频率 (Hz)", _num(min(1000.0, d.fs / 10), 0.01, d.fs / 2)),
+            ("n", "Boxcar 点数", _num(5, 1, 1e6)),
+            ("sweeps", "Sweep", _combo(["显示中的 sweep", "全部 sweep"], 1 if self.continuous else 0)),
+        ], f"采样率 {d.fs:g} Hz。Gaussian 的 σ = 0.1325 / fc（同 Clampfit）。每条 sweep 单独滤波。结果在新窗口里。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_filter(o["kind"], o["fc"] or 1000.0, int(o["n"] or 5), o["sweeps"])
+
+    def compute_filter(self, kind=0, fc=1000.0, n_box=5, sweeps=0):
+        d = self.data
+        fc = float(np.clip(fc, 1e-3, d.fs / 2))
+        ss = self._work_sweeps(sweeps)
+        lens = d.sweep_lens[ss]
+        if self._too_big(int(lens.sum())):
+            return None
+        out = np.empty((int(lens.sum()), d.nch), dtype=np.float32)
+        pos = 0
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for s in ss:
+                s0, n = int(d.sweep_starts[s]), int(d.sweep_lens[s])
+                for ch in range(d.nch):
+                    y = d.scaled(ch, s0, s0 + n)
+                    if kind == 2:
+                        out[pos:pos + n, ch] = boxcar(y, n_box)
+                    else:
+                        lp = gaussian_lowpass(y, d.fs, fc)
+                        out[pos:pos + n, ch] = lp if kind == 0 else y - lp
+                pos += n
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        label = [f"Gaussian 低通 {fc:g} Hz", f"Gaussian 高通 {fc:g} Hz", f"Boxcar {n_box} 点"][kind]
+        return self._open_derived(out, lens, label, cmd_map=dict(enumerate(ss)))
+
+    def subtract_control(self):
+        d = self.data
+        if d.sweep_count < 2:
+            self.status.emit("只有一条 sweep，没有可以减的对照", 2500)
+            return None
+        sel = list(np.flatnonzero(self.sweep_sel))
+        dlg = FormDialog("减对照 (Subtract Control)", [
+            ("ctrl", "对照", _combo(["某一条 sweep", f"选中 sweep 的平均（{format_sweep_list(sel)}）"])),
+            ("sweep", "对照 sweep 编号", _num(self.sweep + 1, 1, d.sweep_count)),
+            ("sweeps", "从哪些 sweep 里减", _combo(["显示中的 sweep", "全部 sweep"], 1)),
+        ], "每条 sweep 逐点减去对照（按较短的长度截齐）。结果在新窗口里。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        ctrl = [int(np.clip((o["sweep"] or 1) - 1, 0, d.sweep_count - 1))] if o["ctrl"] == 0 else sel
+        return self.compute_subtract(ctrl, o["sweeps"])
+
+    def compute_subtract(self, ctrl, sweeps=1):
+        d = self.data
+        ss = self._work_sweeps(sweeps)
+        n = int(min(d.sweep_lens[list(ss) + list(ctrl)]))
+        if self._too_big(n * len(ss)):
+            return None
+        ref = np.zeros((n, d.nch))
+        for s in ctrl:
+            s0 = int(d.sweep_starts[s])
+            ref += d.raw[s0:s0 + n].astype(np.float64)
+        ref = ref / len(ctrl) * d.gain + d.offset
+        out = np.empty((n * len(ss), d.nch), dtype=np.float32)
+        for i, s in enumerate(ss):
+            s0 = int(d.sweep_starts[s])
+            out[i * n:(i + 1) * n] = d.raw[s0:s0 + n].astype(np.float64) * d.gain + d.offset - ref
+        label = f"减对照 sweep {format_sweep_list(ctrl)}"
+        return self._open_derived(out, [n] * len(ss), label, cmd_map=dict(enumerate(ss)))
+
+    # ------------------------------------------------------------ 导出
+    def export_atf(self):
+        """导出为 ATF（Axon Text File，Clampfit 能打开）：显示中的 sweep × 显示的通道，第一列时间。"""
+        d = self.data
+        ss = self._work_sweeps(0) if not self.continuous else [0] if d.sweep_count == 1 else list(range(d.sweep_count))
+        chans = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        n = int(max(d.sweep_lens[ss]))
+        if self._too_big(n * len(ss)):
+            return
+        base = os.path.splitext(d.path.split(" [")[0])[0]
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出为 ATF", base + ".atf", "Axon Text File (*.atf)")
+        if not path:
+            return
+        cols, titles = [np.arange(n) / d.fs], ["Time (s)"]
+        for ch in chans:
+            for s in ss:
+                col = np.full(n, np.nan, dtype=np.float32)
+                s0, ln = int(d.sweep_starts[s]), int(d.sweep_lens[s])
+                col[:ln] = d.scaled(ch, s0, s0 + ln)
+                cols.append(col)
+                titles.append(f"Trace #{s + 1} {self.names[ch]} ({self.abf.adcUnits[ch]})")
+        write_atf(path, cols, titles, comment=os.path.basename(d.path))
+        self.status.emit(f"已导出 {len(cols) - 1} 列：{path}", 4000)
+
+    def save_abf(self):
+        """存成 ABF1（单通道、等长 sweep，int16，缩放按数据范围取）：当前通道、显示中的 sweep。"""
+        d = self.data
+        ss = self._work_sweeps(0)
+        n = int(min(d.sweep_lens[ss]))
+        base = os.path.splitext(d.path.split(" [")[0])[0]
+        suffix = "_" + re.sub(r"[^\w.-]+", "_", getattr(d, "label", "")).strip("_") if isinstance(d, DerivedData) else "_copy"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 ABF（当前通道）", base + suffix + ".abf", "ABF (*.abf)")
+        if not path:
+            return
+        ch = self.active_ch
+        arr = np.vstack([d.scaled(ch, int(d.sweep_starts[s]), int(d.sweep_starts[s]) + n) for s in ss])
+        write_abf1(path, arr, d.fs, units=self.abf.adcUnits[ch])
+        self.status.emit(f"已存 {len(ss)} 条 sweep（{self.names[ch]}）：{path}", 4000)
+
     def _set_average(self, on):
         self.show_average = on
         self._redraw_curves()
@@ -3606,6 +3994,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         act(m, "文件头信息…", v("show_header"), "I")
         act(m, "导出图片…", v("export_image"), "Ctrl+E")
+        act(m, "导出为 ATF（Clampfit 文本）…", v("export_atf"))
+        act(m, "存成 ABF（当前通道）…", v("save_abf"), "Ctrl+S")
         act(m, "存平均为 CSV…", v("save_average"))
         act(m, "退出", self.close, QtGui.QKeySequence.Quit, needs_view=False, role=QtGui.QAction.QuitRole)
 
@@ -3666,8 +4056,12 @@ class MainWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("分析")
         act(m, "统计 (Statistics)…", v("statistics"), "Ctrl+Shift+T")
         act(m, "Quick I-V (Quick Graph)…", v("quick_iv"), "Ctrl+Shift+I")
-        act(m, "平均叠加的 sweep (Average Traces)", v("toggle_average"), check=lambda w: w.show_average)
-        act(m, "存平均为 CSV…", v("save_average"))
+        act(m, "叠加 sweep 的平均曲线（绿色）", v("toggle_average"), check=lambda w: w.show_average)
+        m.addSeparator()
+        act(m, "平均 sweep → 新窗口 (Average Traces)", v("average_to_window"))
+        act(m, "基线校正 → 新窗口 (Adjust Baseline)…", v("adjust_baseline"))
+        act(m, "滤波 → 新窗口 (Filter)…", v("filter_dialog"))
+        act(m, "减对照 → 新窗口 (Subtract Control)…", v("subtract_control"))
         m.addSeparator()
         act(m, "结果窗口", self.show_results, needs_view=False)
 
@@ -3790,9 +4184,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def dropEvent(self, e):
         self.open_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
 
-    def _make_view(self, path, state=None):
+    def open_data(self, data):
+        """把内存里的分析结果（DerivedData）开成一个新标签页。"""
+        view = self._make_view(data.path, data=data)
+        if view is None:
+            return
+        i = self.tabs.addTab(view, os.path.basename(data.path))
+        self.tabs.setTabToolTip(i, data.path)
+        self.stack.setCurrentWidget(self.tabs)
+        self.tabs.setCurrentIndex(i)
+        self.setFocus()
+
+    def _make_view(self, path, state=None, data=None):
         try:
-            data = AbfData(path)
+            data = data or AbfData(path)
             view = FileView(data, state=state)
         except Exception as ex:
             if self.quiet_errors:
@@ -3804,7 +4209,8 @@ class MainWindow(QtWidgets.QMainWindow):
         view.status.connect(lambda msg, ms: self.statusBar().showMessage(msg, ms))
         view.info.connect(lambda t, view=view: self.info_label.setText(t) if self.view() is view else None)
         view.panel.setVisible(self.show_panel)
-        self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
+        if os.path.exists(path):
+            self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
         return view
 
     def open_files(self, paths):
@@ -3971,6 +4377,10 @@ def main():
                     v.act_average.setChecked(True)
                     v.apply_distribute(False, "all", 0)
                     v.act_average.setChecked(False)
+                    dd = v.compute_filter(0, 500.0, sweeps=1)
+                    ok = ok and dd is not None and dd.sweep_count == v.data.sweep_count
+                    w.close_tab(w.tabs.currentIndex())
+                    w.tabs.setCurrentIndex(i)
                 v.cycle_signal(1)
                 v.select_cursor(1)
                 v.arrow(1, "sample")

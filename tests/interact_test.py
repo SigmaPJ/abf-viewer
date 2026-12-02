@@ -356,6 +356,14 @@ if len(sys.argv) > 3:
     x = v2.ov_curve.getData()[0]
     check("big file overview drawn", x is not None and len(x) > 100, f"{0 if x is None else len(x)} pts")
     w.grab().save(os.path.join(tempfile.gettempdir(), "abfview_shot_big.png"))
+    # 后台建金字塔时关闭文件不能崩（0.4.0 之前会段错误）
+    import time
+    for i in range(20):
+        dd_ = abfview.AbfData(sys.argv[3])
+        time.sleep(0.003 * (i % 5))
+        dd_.close()
+    time.sleep(1.0)
+    check("close during background build", True)
 
 print("ALL OK" if not fails else f"FAILED: {fails}")
 app.quit()

@@ -293,3 +293,68 @@ if d.sweep_count > 1:
         check("graph window copy", QtWidgets.QApplication.clipboard().text().startswith("Sweep"))
     v.quick_iv()
     check("quick IV dialog opens", opened and "Quick" in opened[-1], f"{opened[-1:]}")
+
+# 生成新窗口的分析
+import tempfile
+nt = w.tabs.count()
+src = v
+if d.sweep_count > 1:
+    if v.continuous:
+        v.toggle("cont")
+    v.show_all_sweeps()
+    dd = v.average_to_window()
+    check("average opens new tab", w.tabs.count() == nt + 1 and w.view().data is dd)
+    n = int(min(d.sweep_lens))
+    ref = np.mean([d.scaled(0, int(d.sweep_starts[s]), int(d.sweep_starts[s]) + n) for s in range(d.sweep_count)], axis=0)
+    check("average data", np.allclose(dd.sweep_array(0, 0), ref, atol=1e-3 * (np.ptp(ref) + 1)))
+    w.tabs.setCurrentWidget(src)
+    dd = v.compute_subtract([0], 1)
+    check("subtract control: sweep 1 becomes 0", np.allclose(dd.sweep_array(0, 0), 0, atol=1e-4))
+    s1 = d.scaled(0, int(d.sweep_starts[1]), int(d.sweep_starts[1]) + n) - d.scaled(0, 0, n)
+    check("subtract control: sweep 2", np.allclose(dd.sweep_array(0, 1), s1, atol=1e-3 * (np.ptp(s1) + 1)))
+    w.tabs.setCurrentWidget(src)
+dd = v.compute_baseline(2, sweeps=1)
+check("baseline: sweep means are 0", all(abs(dd.sweep_array(ch, s).astype(np.float64).mean()) < 1e-3 * (np.ptp(dd.sweep_array(ch, s)) + 1)
+                                          for s in range(dd.sweep_count) for ch in range(dd.nch)))
+check("baseline keeps shape", dd.sweep_count == d.sweep_count and dd.npts == int(d.sweep_lens.sum()))
+w.tabs.setCurrentWidget(src)
+dd = v.compute_filter(0, 200.0, sweeps=1)
+y0 = d.scaled(0, 0, int(d.sweep_lens[0])).astype(np.float64)
+y1 = dd.sweep_array(0, 0).astype(np.float64)
+check("lowpass reduces noise", np.std(np.diff(y1)) < 0.7 * np.std(np.diff(y0)) and abs(y1.mean() - y0.mean()) < 0.05 * (np.ptp(y0) + 1e-9),
+      f"{np.std(np.diff(y1))} vs {np.std(np.diff(y0))}, mean {y1.mean()} vs {y0.mean()}")
+check("derived view opens and draws", w.view().data is dd and len(w.view().curves[0].getData()[0]) > 10)
+w.view().fit_y()
+w.view().set_sweep(0)
+w.tabs.setCurrentWidget(src)
+# 阶跃的 10–90 上升时间：Gaussian 滤波器理论值 0.3321 / fc
+fs_, fc_ = 50000.0, 500.0
+step = np.r_[np.zeros(5000), np.ones(5000)]
+r = abfview.segment_stats(abfview.gaussian_lowpass(step, fs_, fc_), fs_, 0.0)
+check("gaussian rise time = 0.3321/fc", abs(r["rise"] / 1e3 - 0.3321 / fc_) < 0.03 * 0.3321 / fc_, f"{r['rise']} ms")
+check("boxcar", np.allclose(abfview.boxcar(np.arange(10.0), 3)[1:-1], np.arange(1.0, 9.0)))
+# ATF / ABF 导出
+tmp = tempfile.mkdtemp()
+_orig_save = QtWidgets.QFileDialog.getSaveFileName
+QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (os.path.join(tmp, "out" + os.path.splitext(a[2])[1]), ""))
+v.export_atf()
+lines = open(os.path.join(tmp, "out.atf"), encoding="latin-1").read().splitlines()
+check("ATF header", lines[0] == "ATF\t1.0" and lines[4].startswith('"Time (s)"'), lines[:5])
+row = [float(x) for x in lines[5].split("\t") if x]
+check("ATF first row", np.isclose(row[0], 0.0) and np.isclose(row[1], d.value(v.ch_checks.index(next(c for c in v.ch_checks if c.isChecked())), 0), rtol=1e-5))
+v.save_abf()
+import pyabf
+ab = pyabf.ABF(os.path.join(tmp, "out.abf"))
+ab.setSweep(0)
+s_ref = v._work_sweeps(0)[0]
+nref = len(ab.sweepY)
+check("saved ABF readable", np.allclose(ab.sweepY, d.scaled(v.active_ch, int(d.sweep_starts[s_ref]), int(d.sweep_starts[s_ref]) + nref), rtol=0, atol=np.ptp(ab.sweepY) / 30000 + 1e-6)
+      and ab.sweepCount == len(v._work_sweeps(0)) and ab.sampleRate == int(d.fs), f"{ab.sweepCount} {ab.sampleRate}")
+ad = abfview.AbfData(os.path.join(tmp, "out.abf"))
+check("saved ABF opens in viewer", ad.sweep_count == ab.sweepCount and np.allclose(ad.value(0, 3), ab.sweepY[3]))
+ad.close()
+QtWidgets.QFileDialog.getSaveFileName = _orig_save
+while w.tabs.count() > nt:
+    w.close_tab(w.tabs.count() - 1)
+w.tabs.setCurrentWidget(src)
+check("derived tabs closed", w.view() is src)
