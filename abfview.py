@@ -13,6 +13,7 @@ ABF Viewer —— 快速 ABF 查看器（类 Clampfit 浏览体验）
 """
 import functools
 import os
+import re
 import sys
 import threading
 
@@ -21,7 +22,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 APP_NAME = "ABF Viewer"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
@@ -34,54 +35,74 @@ CURSOR_STYLE = {
     4: ("#16a085", QtCore.Qt.DashLine),
 }
 AXIS_WIDTH = 74
+SEL_COLOR = "#e00000"               # Clampfit：选中（当前）的 sweep 是红的
+OTHER_PEN = (0, 0, 0)               # 其余 sweep 黑色（不透明：半透明折线在线段重叠处会变成虚线状）
+BAR_COLORS = ("#e2e2e2", "#6d7889")  # 信号栏：普通 / 当前通道（Clampfit 里当前信号的栏是深灰）
+CURSOR_BAR_BG = "#d6d6d6"
+TAG_TYPES = {0: "Time", 1: "Comment", 2: "External", 3: "Voice", 4: "New file", 5: "Annotation"}
 pg.setConfigOptions(antialias=False, background="w", foreground="k")
 
 HELP_TEXT = """\
-文件 / 标签页
+菜单栏和 Clampfit 一样：文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，所有命令和快捷键都在里面。
+
+文件 / 窗口
   ⌘O            打开（可多选，每个文件一个标签页；也可拖入窗口）
-  ⌘W            关闭当前标签页
+  ⌘W            关闭当前文件
+  F8 / ⇧F8      换成同文件夹的下一个 / 上一个 ABF（也可 ] / [）
   ⌘⇧] / ⌘⇧[     下一个 / 上一个标签页（也可 ⌃Tab）  ⌘1…⌘9  第 n 个标签页
-  F8 / ⇧F8      在当前标签页里换成同文件夹的下一个 / 上一个 ABF（也可 ] / [）
-  I             显示完整 ABF 头信息
+  I             文件头信息      ⌘E  导出图片      ⌘C  复制图像（贴进 PPT / Word）
+  P             显示 / 隐藏右侧信息面板
 
-浏览
-  . / ,         下一个 / 上一个 sweep（同 Clampfit，按不按 ⇧ 都行；也可 → / ←）
-                连续模式下为左右平移半屏
+Sweep（照 Clampfit）
+  . / ,         下一个 / 上一个 sweep（按不按 ⇧ 都行）；拼接显示时左右平移半屏
+  ← / →         同上（没有选中 cursor 的时候）
   Home / End    第一个 / 最后一个 sweep
-  Enter         只看当前 sweep ↔ 叠加全部 sweep（也可 O）
-  T             sweep 模式 ↔ 连续（拼接）模式
-  C             显示 / 隐藏刺激命令波形
+  Enter         切换 sweep 列表：只看当前 → 选中的 → 全部
+  O             叠加多条 sweep 开 / 关
+  单击曲线       选中那条 sweep（变红，其余黑色）
+  ⌫ / Del       隐藏当前 sweep          ⌘⇧S  选择 sweep（3,10..13,15 这种写法）
+  T             sweep 显示 ↔ 拼接显示（sweep 之间有分隔线）
+  视图 ▸ 错开排列   叠加的 sweep 上下错开（Distribute Traces）
+  C             刺激命令波形
 
-缩放（照 Clampfit 的习惯；绘图区上方工具栏有对应按钮）
-  在坐标轴上拖出一段     该轴放大到这一段（鼠标是放大镜，拖动时显示选区带）
-  ⌘ + 拖动绘图区       区域缩放（Zoom Area）：X、Y 一起放大到框住的范围
+通道
+  ⇧PgUp / ⇧PgDn  上一个 / 下一个通道（当前通道的信号栏是深灰色）；单击某个通道也会选中它
+  键盘的 Y 缩放 / 平移都只作用于当前通道
+
+缩放（绘图区上方工具栏有对应按钮）
+  在坐标轴上拖出一段     该轴放大到这一段（鼠标是放大镜）
+  ⌘ + 拖动绘图区       区域缩放（Zoom Area）
   Y 轴栏左下 ▲ ▼        该通道 Y 放大 / 缩小 ×2（以中间为准）
   X 轴左端 ◀ ▶         X 缩小 / 放大 ×2（左端不动）
-  双击坐标轴           设置该轴范围
-  右键坐标轴 / 绘图区    菜单：自动缩放、满量程、×2、cursor 之间、设置范围…
-  ⇧ + 拖动坐标轴       平移该轴      ⌥ + 拖动坐标轴  拉伸 / 压缩 scale
+  双击坐标轴           设置该轴范围；双击绘图区 = 窗口属性
+  右键坐标轴 / 绘图区    菜单
+  ⇧ + 拖动坐标轴       平移该轴      ⌥ + 拖动坐标轴  拉伸 / 压缩
   滚轮                缩放；在坐标轴上滚动只缩放该轴
-  拖动通道之间的分隔线   改变各通道的高度
-  ⌘Z 或 ⌫  上一视图（撤销缩放 / 平移）    ⇧⌘Z  重做
-  Y  全部 Y 自动（可见数据占 90%）   X  X 全程   ⇧A  满量程（X 全程 + Y 采集满量程）
-  A  全局适配（X 全程 + Y 自动）    B  X 缩放到 cursor 之间
-  ↑ / ↓  X 放大 / 缩小（左端不动）  ⇧↑ / ⇧↓  Y 放大 / 缩小   PgUp / PgDn  Y 上下平移
-  F  Y 跟随：翻 sweep / 平移时自动适配 Y
-  Z  绘图区普通拖动：平移 ↔ 框选缩放
-  右侧面板直接输入 X / Y 范围，回车生效
+  ⌘Z  上一视图    ⇧⌘Z  重做
+  Y  全部 Y 自动（数据占 90%）   X  X 全程   ⇧A  满量程   A  全局适配   B  缩放到 cursor 之间
+  ↑ / ↓  X 放大 / 缩小    ⇧↑ / ⇧↓  当前通道 Y 放大 / 缩小    PgUp / PgDn  当前通道 Y 平移
+  F  Y 跟随     Z  绘图区拖动 = 框选缩放     V  缩略图
 
-缩略图（底部，V 显示 / 隐藏）
-  拖动蓝框 = 平移     拖动蓝框两边 = 缩放
-  在框外拖出一段 = 放大到这一段     单击 = 把视窗移到这里
+缩略图（底部）
+  拖动蓝框 = 平移     拖动蓝框两边 = 缩放     框外拖出一段 = 放大到这段     单击 = 移过去
 
-Cursor
-  1 / 2 / 3 / 4  把 cursor 放到鼠标所在的时间点；直接拖动竖线也行
-  ⇧ + 单击绘图区   把 cursor 拉到当前视野里（Bring Cursors）
-  0 或 K          显示 / 隐藏 cursor
-  ⇧⌘C            复制读数（时间、数值、Δt、ΔY、区间 mean/min/max/峰峰值）
+Cursor（顶部灰条里是 cursor 的三角手柄和编号）
+  1 / 2 / 3 / 4  选中 cursor（编号变红）；还没放或不在视野里就放到鼠标处
+  ⌥1…⌥4         把 cursor 放到鼠标处
+  ← / →          选中的 cursor 移 1 像素   ⇧← / ⇧→  移 20 像素   ⌘← / ⌘→  移 1 个样点
+  Esc            取消选中（← → 恢复翻 sweep）
+  拖竖线 / 拖手柄    移动 cursor      双击 cursor = Cursor 属性（按时间 / 样点 / tag 移动）
+  F4 / ⇧F4       重复 / 反向重复上一次相对移动
+  ⇧ + 单击绘图区   把 cursor 拉到视野里（Bring Cursors）
+  0 或 K          显示 / 隐藏 cursor 竖线     右键 cursor = cursor 菜单（数值框、转到 cursor…）
+  ⇧⌘C            复制读数
+
+分析
+  ⌘⇧T            统计（cursor 之间的峰值、面积、上升时间、半高宽、斜率…），结果进结果窗口
+  分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
 Tag
-  G / ⇧G         下一个 / 上一个 tag；双击右侧列表跳转
+  G / ⇧G         下一个 / 上一个 tag     ⌘⇧G  转到 tag…（列表）
 """
 
 
@@ -98,6 +119,33 @@ def fmt_time(dt):
     if ad < 1:
         return f"{dt * 1e3:.3f} ms"
     return f"{dt:.4f} s"
+
+
+def parse_sweep_list(text, n):
+    """Clampfit 的 sweep 列表写法：3,10..13,15（也接受 10-13）。返回从 0 开始的 sweep 序号。"""
+    out = set()
+    for part in text.replace(" ", "").replace("，", ",").split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:(?:\.\.|-|–)(\d+))?", part)
+        if not m:
+            raise ValueError(part)
+        a, b = sorted((int(m[1]), int(m[2] or m[1])))
+        out.update(range(max(a, 1), min(b, n) + 1))
+    return sorted(i - 1 for i in out)
+
+
+def format_sweep_list(idx):
+    """parse_sweep_list 的反过来：[0,1,2,4] -> "1..3,5"。"""
+    parts, idx = [], sorted(int(i) + 1 for i in idx)
+    i = 0
+    while i < len(idx):
+        j = i
+        while j + 1 < len(idx) and idx[j + 1] == idx[j] + 1:
+            j += 1
+        parts.append(str(idx[i]) if i == j else f"{idx[i]}..{idx[j]}")
+        i = j + 1
+    return ",".join(parts)
 
 
 def env_from_array(y, x0, fs, xa, xb, width):
@@ -251,7 +299,18 @@ class AbfData:
             return None
         target = (ib - ia) / (2.0 * max(width, 100))
         if target < 2 * self.BASE_BIN:
-            return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
+            # 每像素只有几个到十几个样点：直接对可见区间求 min/max。
+            # 不能直接画原始点——非抗锯齿的细线会丢掉不到 1 像素长的线段，曲线看起来像虚线
+            b = int(target)
+            if b < 2:
+                return (np.arange(ia, ib) - s0) / fs + xoff, self.scaled(ch, ia, ib)
+            seg = self.raw[ia:ib, ch]
+            m = -(-len(seg) // b)
+            pad = m * b - len(seg)
+            if pad:
+                seg = np.concatenate([seg, np.repeat(seg[-1:], pad)])
+            v = seg.reshape(m, b)
+            return self._interleave(ch, v.min(1), v.max(1), ia + np.arange(m) * b, b, s0, xoff)
         levels = self._pyr.get(ch)
         if levels is None and (ib - ia) <= 3_000_000:
             # 金字塔还没建好：直接对可见区间现场求 min/max，不等待
@@ -318,6 +377,226 @@ def magnifier_cursor():
     return _MAGNIFIER
 
 
+# ======================================================== cursor 之间的统计
+STAT_COLUMNS = ["文件", "Sweep", "通道", "单位", "区间起 (s)", "区间止 (s)", "基线", "峰值", "峰值时间 (s)",
+                "反向峰", "平均", "标准差", "面积 (单位·ms)", "上升时间 10–90 (ms)", "半高宽 (ms)",
+                "最大上升斜率 (单位/ms)", "最大衰减斜率 (单位/ms)", "最大值", "最小值"]
+
+
+def segment_stats(y, fs, t0, base=0.0, polarity="pos"):
+    """一段数据的 Clampfit 式统计。峰值、面积、斜率都相对基线；时间从 sweep 开头算。"""
+    y = np.asarray(y, dtype=np.float64)
+    n = len(y)
+    if n == 0:
+        return None
+    yb = y - base
+    if polarity == "neg":
+        ip = int(np.argmin(yb))
+    elif polarity == "abs":
+        ip = int(np.argmax(np.abs(yb)))
+    else:
+        ip = int(np.argmax(yb))
+    peak = float(yb[ip])
+    sign = 1.0 if peak >= 0 else -1.0
+    ia = int(np.argmin(yb)) if sign > 0 else int(np.argmax(yb))
+    z = yb * sign  # 峰朝上
+    amp = abs(peak)
+    rise = hw = np.nan
+    if amp > 0 and ip > 0:
+        pre = z[:ip + 1]
+        a10 = np.flatnonzero(pre >= 0.1 * amp)
+        a90 = np.flatnonzero(pre >= 0.9 * amp)
+        if len(a10) and len(a90):
+            rise = (a90[0] - a10[0]) / fs * 1e3
+    if amp > 0:
+        below_l = np.flatnonzero(z[:ip] < 0.5 * amp)
+        below_r = np.flatnonzero(z[ip:] < 0.5 * amp)
+        if len(below_l) and len(below_r):
+            hw = ((ip + below_r[0]) - (below_l[-1] + 1)) / fs * 1e3
+    dz = np.diff(z) * fs / 1e3 if n > 1 else np.array([np.nan])
+    up = float(np.max(dz[:max(ip, 1)])) * sign if n > 1 else np.nan
+    down = float(np.min(dz[ip:])) * sign if n > 1 and ip < n - 1 else np.nan
+    area = float(np.sum((yb[1:] + yb[:-1]) / 2)) / fs * 1e3 if n > 1 else 0.0
+    return dict(base=base, peak=peak, peak_t=t0 + ip / fs, anti=float(yb[ia]), mean=float(y.mean()),
+                sd=float(y.std(ddof=1)) if n > 1 else 0.0, area=area, rise=rise, hw=hw, up=up, down=down,
+                max=float(y.max()), min=float(y.min()))
+
+
+# ======================================================== 工具栏图标（自己画的，不用任何外部素材）
+_ICONS = {}
+
+
+def _icon_painter(name, p):
+    """在 18×18 的格子里画图标。"""
+    ink, red, blue, grey = QtGui.QColor("#2b2b2b"), QtGui.QColor(SEL_COLOR), QtGui.QColor("#2f6fd0"), QtGui.QColor("#9aa1ab")
+    P = QtCore.QPointF
+
+    def pen(c=ink, w=1.4, style=QtCore.Qt.SolidLine):
+        p.setPen(QtGui.QPen(c, w, style, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        p.setBrush(QtCore.Qt.NoBrush)
+
+    def poly(pts, c=ink, fill=True):
+        p.setPen(QtGui.QPen(c, 1.0) if not fill else QtCore.Qt.NoPen)
+        p.setBrush(c if fill else QtCore.Qt.NoBrush)
+        p.drawPolygon(QtGui.QPolygonF([P(*q) for q in pts]))
+
+    def line(*pts, c=ink, w=1.4, style=QtCore.Qt.SolidLine):
+        pen(c, w, style)
+        p.drawPolyline(QtGui.QPolygonF([P(*q) for q in pts]))
+
+    def wave(y, c=ink, x0=2, x1=16, amp=2.5, w=1.3):
+        pts = [(x, y - amp * np.sin((x - x0) / (x1 - x0) * 2 * np.pi) * (1 if (x - x0) < 9 else 0.4))
+               for x in np.linspace(x0, x1, 15)]
+        line(*pts, c=c, w=w)
+
+    def arrow_h(y, a, b, c=ink):  # 双向水平箭头
+        line((a + 2, y), (b - 2, y), c=c)
+        poly([(a, y), (a + 3, y - 2.5), (a + 3, y + 2.5)], c)
+        poly([(b, y), (b - 3, y - 2.5), (b - 3, y + 2.5)], c)
+
+    def arrow_v(x, a, b, c=ink):
+        line((x, a + 2), (x, b - 2), c=c)
+        poly([(x, a), (x - 2.5, a + 3), (x + 2.5, a + 3)], c)
+        poly([(x, b), (x - 2.5, b - 3), (x + 2.5, b - 3)], c)
+
+    def glass(sign, letter):
+        pen(ink, 1.6)
+        p.drawEllipse(QtCore.QRectF(1.5, 1.5, 10, 10))
+        line((10, 10), (15.5, 15.5), w=2.2)
+        line((4, 6.5), (9, 6.5), w=1.5)
+        if sign > 0:
+            line((6.5, 4), (6.5, 9), w=1.5)
+        f = p.font()
+        f.setPixelSize(8)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(blue)
+        p.drawText(QtCore.QRectF(11, 0, 7, 9), QtCore.Qt.AlignCenter, letter)
+
+    if name in ("undo", "redo"):
+        s = 1 if name == "undo" else -1
+        path = QtGui.QPainterPath()
+        cx = 9
+        path.moveTo(cx - s * 4, 7)
+        path.cubicTo(cx + s * 6, 5, cx + s * 7, 14, cx - s * 1, 14)
+        pen(w=1.6)
+        p.drawPath(path)
+        poly([(cx - s * 7, 7), (cx - s * 3, 3.5), (cx - s * 3, 10.5)])
+    elif name == "fit_y":
+        arrow_v(4, 1, 17, blue)
+        wave(9, x0=7, x1=17, amp=4)
+    elif name == "fit_x":
+        line((1.5, 3), (1.5, 15))
+        line((16.5, 3), (16.5, 15))
+        arrow_h(9, 2.5, 15.5, blue)
+    elif name == "full_scale":
+        pen(grey, 1.2)
+        p.drawRect(QtCore.QRectF(4.5, 4.5, 9, 9))
+        for (x, y, dx, dy) in ((1, 1, 1, 1), (17, 1, -1, 1), (1, 17, 1, -1), (17, 17, -1, -1)):
+            line((x + 3.5 * dx, y + 3.5 * dy), (x, y), c=blue, w=1.4)
+            poly([(x, y), (x + 3.5 * dx, y), (x, y + 3.5 * dy)], blue)
+    elif name == "auto_all":
+        pen(grey, 1.2)
+        p.drawRect(QtCore.QRectF(1.5, 1.5, 15, 15))
+        wave(9, x0=3, x1=15, amp=4.5)
+    elif name == "between":
+        line((3, 1), (3, 17), c=QtGui.QColor("#e67e22"), w=1.6)
+        line((15, 1), (15, 17), c=QtGui.QColor("#e67e22"), w=1.6, style=QtCore.Qt.DashLine)
+        arrow_h(9, 4, 14, blue)
+    elif name in ("x_in", "x_out", "y_in", "y_out"):
+        glass(1 if name.endswith("in") else -1, name[0].upper())
+    elif name in ("prev", "next"):
+        s = 1 if name == "next" else -1
+        cx = 9
+        poly([(cx - s * 4, 3), (cx + s * 4, 9), (cx - s * 4, 15)])
+        line((cx + s * 6, 3), (cx + s * 6, 15), w=2)
+    elif name == "sweep_list":
+        wave(5, c=ink, amp=2)
+        wave(9.5, c=ink, amp=2)
+        wave(14, c=red, amp=2, w=1.7)
+    elif name == "select":
+        for i, y in enumerate((4, 9, 14)):
+            line((8, y), (17, y), c=ink if i != 1 else grey)
+            if i != 1:
+                line((1.5, y), (3.5, y + 2), (6.5, y - 2.5), c=blue, w=1.6)
+    elif name == "hide":
+        wave(9, c=grey, amp=3)
+        line((11, 10), (17, 16), c=red, w=2)
+        line((17, 10), (11, 16), c=red, w=2)
+    elif name == "distribute":
+        for i, y in enumerate((4, 9, 14)):
+            wave(y, c=red if i == 0 else ink, x0=2 + i * 0, x1=16, amp=1.8)
+        arrow_v(17, 2, 16, blue)
+    elif name in ("sig_prev", "sig_next"):
+        pen(grey, 1.2)
+        p.drawRect(QtCore.QRectF(1.5, 1.5, 10, 6.5))
+        p.drawRect(QtCore.QRectF(1.5, 10, 10, 6.5))
+        p.fillRect(QtCore.QRectF(1.5, 1.5 if name == "sig_prev" else 10, 3, 6.5), QtGui.QColor(BAR_COLORS[1]))
+        if name == "sig_prev":
+            poly([(15, 3), (12.5, 8), (17.5, 8)], blue)
+        else:
+            poly([(15, 15), (12.5, 10), (17.5, 10)], blue)
+    elif name == "boxes":
+        line((5, 1), (5, 17), c=QtGui.QColor("#e67e22"), w=1.6)
+        pen(ink, 1.1)
+        p.setBrush(QtGui.QColor("white"))
+        p.drawRect(QtCore.QRectF(6.5, 3.5, 10, 7))
+        line((8.5, 6), (14.5, 6), w=1)
+        line((8.5, 8.5), (12.5, 8.5), w=1)
+    elif name == "bring":
+        pen(grey, 1.2)
+        p.drawRect(QtCore.QRectF(5.5, 1.5, 11, 15))
+        line((9, 3), (9, 15), c=QtGui.QColor("#e67e22"), w=1.6)
+        line((1, 9), (6, 9), c=blue, w=1.6)
+        poly([(7.5, 9), (4.5, 6.5), (4.5, 11.5)], blue)
+    elif name == "follow":
+        wave(9, x0=6, x1=17, amp=4)
+        arrow_v(3, 2, 16, blue)
+        line((1, 2), (5, 2), c=blue, w=1)
+        line((1, 16), (5, 16), c=blue, w=1)
+    elif name == "rect":
+        pen(blue, 1.3, QtCore.Qt.DashLine)
+        p.drawRect(QtCore.QRectF(1.5, 3.5, 12, 9))
+        line((10, 10), (16.5, 16.5), w=2)
+    elif name == "overview":
+        pen(grey, 1.2)
+        p.drawRect(QtCore.QRectF(1.5, 6.5, 15, 6))
+        wave(9.5, x0=2.5, x1=15.5, amp=1.6, w=1)
+        p.fillRect(QtCore.QRectF(6, 6.5, 5, 6), QtGui.QColor(47, 111, 208, 90))
+        line((6, 5.5), (6, 13.5), c=blue, w=1.5)
+        line((11, 5.5), (11, 13.5), c=blue, w=1.5)
+    elif name == "panel":
+        pen(ink, 1.2)
+        p.drawRect(QtCore.QRectF(1.5, 2.5, 15, 13))
+        p.fillRect(QtCore.QRectF(11, 3, 5, 12), QtGui.QColor("#c9d3e0"))
+        line((11, 2.5), (11, 15.5), w=1.2)
+    elif name == "stats":
+        for i, h in enumerate((6, 11, 8, 14)):
+            p.fillRect(QtCore.QRectF(2 + i * 4, 17 - h, 3, h), blue if i != 3 else red)
+    elif name == "average":
+        wave(6, c=grey, amp=3)
+        wave(12, c=grey, amp=2)
+        wave(9, c=red, amp=2.5, w=1.8)
+    elif name == "props":
+        pen(ink, 1.2)
+        p.drawRect(QtCore.QRectF(1.5, 2.5, 15, 13))
+        p.fillRect(QtCore.QRectF(2, 3, 14, 3), QtGui.QColor("#6d7889"))
+        wave(11, x0=3, x1=15, amp=2.5, w=1.1)
+
+
+def make_icon(name):
+    if name not in _ICONS:
+        pm = QtGui.QPixmap(36, 36)
+        pm.setDevicePixelRatio(2)
+        pm.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        _icon_painter(name, p)
+        p.end()
+        _ICONS[name] = QtGui.QIcon(pm)
+    return _ICONS[name]
+
+
 class AxisButton(pg.GraphicsObject):
     """坐标轴栏里的小三角按钮（Clampfit 式）：Y 轴 ▲▼ 以中间为准放大 / 缩小，X 轴 ◀▶ 以左端为准。"""
 
@@ -369,6 +648,21 @@ class DragAxis(pg.AxisItem):
         super().__init__(*args, **kwargs)
         self.setCursor(magnifier_cursor())
         self._buttons = []
+        self._bar = None
+
+    def set_bar(self, color):
+        """Y 轴最左边的信号栏底色（Clampfit 的 Signal Properties 栏；None = 不画）。"""
+        self._bar = color
+        self.update()
+
+    def _bar_width(self):
+        return self.label.boundingRect().height() + 2
+
+    def paint(self, p, *args):
+        if self._bar and self._ax() == 1:
+            r = self.mapRectFromParent(self.geometry())
+            p.fillRect(QtCore.QRectF(r.left(), r.top(), self._bar_width(), r.height()), QtGui.QColor(self._bar))
+        super().paint(p, *args)
 
     def add_button(self, direction, tip, callback):
         self._buttons.append(AxisButton(direction, tip, callback, self))
@@ -387,8 +681,8 @@ class DragAxis(pg.AxisItem):
         r = self.mapRectFromParent(self.geometry())
         n = len(buttons)
         for i, b in enumerate(buttons):
-            if self._ax() == 1:   # Y 轴：坐标轴栏左下角，上下排
-                b.setPos(r.left() + 3, r.bottom() - 13 * (n - i) - 1)
+            if self._ax() == 1:   # Y 轴：信号栏右边、坐标轴栏下端，上下排
+                b.setPos(r.left() + self._bar_width() + 3, r.bottom() - 13 * (n - i) - 1)
             else:                 # X 轴：在坐标轴左端外侧（Y 轴栏下面的角上），左右排
                 b.setPos(r.left() - 15 * (n - i) - 4, r.top() + 6)
 
@@ -479,6 +773,8 @@ class DataBox(pg.ViewBox):
 
     shift_clicked = None   # fn()
     menu_requested = None  # fn(viewbox, screen_pos)
+    left_clicked = None    # fn(viewbox, scene_pos)：单击选中 sweep
+    double_clicked = None  # fn(viewbox)
 
     def mouseDragEvent(self, ev, axis=None):
         if ev.isStart():
@@ -510,7 +806,75 @@ class DataBox(pg.ViewBox):
             ev.accept()
             self.shift_clicked()
             return
+        if ev.button() == QtCore.Qt.LeftButton and not ev.modifiers():
+            ev.accept()
+            if ev.double():
+                if self.double_clicked:
+                    self.double_clicked(self)
+            elif self.left_clicked:
+                self.left_clicked(self, ev.scenePos())
+            return
         super().mouseClickEvent(ev)
+
+
+class VLines(pg.GraphicsObject):
+    """一组贯穿上下的竖线（拼接显示里 sweep 之间的分隔线），只画视野里的。"""
+
+    def __init__(self, pen):
+        super().__init__()
+        self._x = np.empty(0)
+        self._pen = pen
+
+    def set_x(self, xs):
+        self._x = np.asarray(xs, dtype=float)
+        self.prepareGeometryChange()
+        self.update()
+
+    def viewTransformChanged(self):
+        super().viewTransformChanged()
+        self.prepareGeometryChange()
+
+    def boundingRect(self):
+        r = self.viewRect()
+        return QtCore.QRectF() if r is None else r
+
+    def paint(self, p, *args):
+        r = self.viewRect()
+        if r is None or not len(self._x):
+            return
+        xs = self._x[(self._x >= r.left()) & (self._x <= r.right())]
+        if len(xs) > 3000:  # 太密了画出来也是一片灰
+            return
+        p.setPen(self._pen)
+        for x in xs:
+            p.drawLine(QtCore.QPointF(x, r.top()), QtCore.QPointF(x, r.bottom()))
+
+
+class CursorBarBox(pg.ViewBox):
+    """绘图区上方的灰色 cursor 条：cursor 的三角手柄和编号在这里；右键 = cursor 菜单，双击 = cursor 属性。"""
+
+    menu_requested = None   # fn(screen_pos)
+    double_clicked = None   # fn()
+
+    def __init__(self):
+        super().__init__(enableMenu=False)
+        self.setMouseEnabled(False, False)
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == QtCore.Qt.RightButton and self.menu_requested:
+            ev.accept()
+            self.menu_requested(ev.screenPos().toPoint())
+        elif ev.button() == QtCore.Qt.LeftButton and ev.double() and self.double_clicked:
+            ev.accept()
+            self.double_clicked()
+        else:
+            ev.ignore()
+
+    def mouseDragEvent(self, ev, axis=None):
+        ev.ignore()
+
+    def wheelEvent(self, ev, axis=None):
+        ev.ignore()
 
 
 # ============================================================ 缩略图
@@ -584,6 +948,353 @@ class ViewRegion(pg.LinearRegionItem):
             self.sigRegionChangeFinished.emit(self)
 
 
+# ============================================================ 对话框
+def _button_box(dlg, layout):
+    bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    layout.addWidget(bb) if isinstance(layout, QtWidgets.QBoxLayout) else layout.addRow(bb)
+    return bb
+
+
+class SweepSelectDialog(QtWidgets.QDialog):
+    """Clampfit 的 View ▸ Select Sweeps：列表里拖选 / ⇧ / ⌘ 多选，或者直接输入 3,10..13,15。"""
+
+    def __init__(self, n, sel, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("选择 sweep (Select Sweeps)")
+        self.n = n
+        lay = QtWidgets.QVBoxLayout(self)
+        row = QtWidgets.QHBoxLayout()
+        self.list = QtWidgets.QListWidget()
+        self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.list.addItems([f"Sweep {i + 1}" for i in range(n)])
+        self.list.setMinimumHeight(260)
+        row.addWidget(self.list, 1)
+        col = QtWidgets.QVBoxLayout()
+        for text, fn in (("全选", lambda: np.ones(n, bool)), ("全不选", lambda: np.zeros(n, bool)),
+                         ("反选", lambda: ~self.selection()),
+                         ("奇数", lambda: np.arange(n) % 2 == 0), ("偶数", lambda: np.arange(n) % 2 == 1)):
+            b = QtWidgets.QPushButton(text)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda *_, fn=fn: self._set(fn()))
+            col.addWidget(b)
+        col.addStretch(1)
+        row.addLayout(col)
+        lay.addLayout(row)
+        form = QtWidgets.QFormLayout()
+        self.edit = QtWidgets.QLineEdit()
+        self.edit.setPlaceholderText("例如 3,10..13,15")
+        self.edit.textEdited.connect(self._from_text)
+        form.addRow("范围", self.edit)
+        lay.addLayout(form)
+        self.msg = QtWidgets.QLabel("编号从 1 开始；逗号分隔，连续的一段用 .. 连起来")
+        self.msg.setStyleSheet("color: #777; font-size: 11px;")
+        lay.addWidget(self.msg)
+        _button_box(self, lay)
+        self.list.itemSelectionChanged.connect(self._to_text)
+        self._set(np.asarray(sel, bool))
+
+    def selection(self):
+        out = np.zeros(self.n, bool)
+        for it in self.list.selectedItems():
+            out[self.list.row(it)] = True
+        return out
+
+    def _set(self, sel):
+        self.list.blockSignals(True)
+        self.list.clearSelection()
+        for i in np.flatnonzero(sel):
+            self.list.item(int(i)).setSelected(True)
+        self.list.blockSignals(False)
+        self._to_text()
+
+    def _to_text(self):
+        self.edit.setText(format_sweep_list(np.flatnonzero(self.selection())))
+        self.msg.setText(f"已选 {int(self.selection().sum())} / {self.n} 条")
+
+    def _from_text(self, text):
+        try:
+            idx = parse_sweep_list(text, self.n)
+        except ValueError as ex:
+            self.msg.setText(f"看不懂：{ex}")
+            return
+        sel = np.zeros(self.n, bool)
+        sel[idx] = True
+        self.list.blockSignals(True)
+        self.list.clearSelection()
+        for i in idx:
+            self.list.item(i).setSelected(True)
+        self.list.blockSignals(False)
+        self.msg.setText(f"已选 {len(idx)} / {self.n} 条")
+
+
+class DistributeDialog(QtWidgets.QDialog):
+    """Clampfit 的 View ▸ Distribute Traces：把叠加的 sweep 上下错开（只影响显示）。"""
+
+    def __init__(self, on, value, unit, name, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("错开排列 (Distribute Traces)")
+        self.unit = unit
+        form = QtWidgets.QFormLayout(self)
+        self.cb = QtWidgets.QCheckBox("上下错开 (Vertical Separation)")
+        self.cb.setChecked(True)
+        form.addRow(self.cb)
+        self.r_active = QtWidgets.QRadioButton(f"当前通道（{name}）")
+        self.r_all = QtWidgets.QRadioButton("全部通道")
+        self.r_active.setChecked(True)
+        box = QtWidgets.QVBoxLayout()
+        box.addWidget(self.r_active)
+        box.addWidget(self.r_all)
+        form.addRow("应用于", box)
+        self.value = QtWidgets.QLineEdit(f"{value:g}")
+        self.value.setValidator(QtGui.QDoubleValidator(0, 1e12, 6))
+        self.unit_label = QtWidgets.QLabel(unit)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.value)
+        row.addWidget(self.unit_label)
+        form.addRow("间距", row)
+        self._last = {"active": f"{value:g}", "all": "10"}
+        self.r_active.toggled.connect(self._scope_changed)
+        hint = QtWidgets.QLabel("当前通道：间距用该通道的单位；全部通道：间距是各通道可见 Y 范围的百分比。\n"
+                                "取消勾选 = 关闭错开。")
+        hint.setStyleSheet("color: #777; font-size: 11px;")
+        form.addRow(hint)
+        _button_box(self, form)
+
+    def _scope_changed(self, active):
+        old, new = ("all", "active") if active else ("active", "all")
+        self._last[old] = self.value.text()
+        self.value.setText(self._last[new])
+        self.unit_label.setText(self.unit if active else "%")
+
+    def result_values(self):
+        try:
+            v = float(self.value.text())
+        except ValueError:
+            v = 0.0
+        return self.cb.isChecked(), "active" if self.r_active.isChecked() else "all", v
+
+
+class CursorDialog(QtWidgets.QDialog):
+    """Clampfit 的 Cursor Properties ▸ Move To：按时间 / 样点号 / tag 移动 cursor（绝对或相对）。
+    相对移动做过一次之后，F4 重复、⇧F4 反方向。"""
+
+    KINDS = ("time", "sample", "tag")
+
+    def __init__(self, view, k, parent=None):
+        super().__init__(parent)
+        self.view = view
+        self.setWindowTitle("Cursor 属性 (Cursor Properties)")
+        form = QtWidgets.QFormLayout(self)
+        self.which = QtWidgets.QComboBox()
+        self.which.addItems([f"Cursor {i}" for i in CURSOR_STYLE])
+        self.which.setCurrentIndex((k or 1) - 1)
+        self.which.currentIndexChanged.connect(self._fill)
+        form.addRow("Cursor", self.which)
+        grid = QtWidgets.QGridLayout()
+        self.radios, self.edits, self.modes = {}, {}, {}
+        ntag = len(view.abf.tagComments)
+        for row, (kind, text) in enumerate(zip(self.KINDS, ("时间 (s)", "样点号", "Tag 编号"))):
+            r = QtWidgets.QRadioButton(text)
+            e = QtWidgets.QLineEdit()
+            e.setValidator(QtGui.QDoubleValidator() if kind == "time" else QtGui.QIntValidator())
+            e.textEdited.connect(lambda *_, r=r: r.setChecked(True))
+            m = QtWidgets.QComboBox()
+            m.addItems(["绝对", "相对"])
+            m.currentIndexChanged.connect(lambda i, kind=kind: self._mode_changed(kind, i))
+            if kind == "tag" and not ntag:
+                for wdg in (r, e, m):
+                    wdg.setEnabled(False)
+            grid.addWidget(r, row, 0)
+            grid.addWidget(e, row, 1)
+            grid.addWidget(m, row, 2)
+            self.radios[kind], self.edits[kind], self.modes[kind] = r, e, m
+        self.radios["time"].setChecked(True)
+        box = QtWidgets.QGroupBox("移动到 (Move To)")
+        box.setLayout(grid)
+        form.addRow(box)
+        self.keep = QtWidgets.QCheckBox("保持在视野内 (Keep cursor in view)")
+        self.keep.setChecked(True)
+        form.addRow(self.keep)
+        hint = QtWidgets.QLabel("相对移动之后可以按 F4 重复、⇧F4 反方向；样点号从这条 sweep 的开头算（从 0 开始）")
+        hint.setStyleSheet("color: #777; font-size: 11px;")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        _button_box(self, form)
+        self._fill()
+
+    def cursor(self):
+        return self.which.currentIndex() + 1
+
+    def _fill(self):
+        v, k = self.view, self.cursor()
+        x = v.cursor_pos.get(k)
+        x = x if x is not None else sum(v.plots[0].vb.viewRange()[0]) / 2
+        for kind in self.KINDS:
+            self.modes[kind].blockSignals(True)
+            self.modes[kind].setCurrentIndex(0)
+            self.modes[kind].blockSignals(False)
+        self.edits["time"].setText(f"{x:.6g}")
+        self.edits["sample"].setText(str(int(round(x * v.data.fs))))
+        self.edits["tag"].setText(str(v._cursor_tag.get(k, 0) + 1))
+
+    def _mode_changed(self, kind, i):
+        self.radios[kind].setChecked(True)
+        if i == 1:
+            self.edits[kind].setText("1" if kind == "tag" else "0")
+        else:
+            self._fill()
+
+    def move(self):
+        kind = next(k for k, r in self.radios.items() if r.isChecked())
+        try:
+            amount = float(self.edits[kind].text())
+        except ValueError:
+            return None
+        return self.cursor(), kind, self.modes[kind].currentIndex() == 1, amount, self.keep.isChecked()
+
+
+class ListPickDialog(QtWidgets.QDialog):
+    """通用的"从表里挑一行 / 几行"对话框（转到 cursor、转到 tag）。"""
+
+    def __init__(self, title, headers, rows, multi=False, copy=False, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 360)
+        lay = QtWidgets.QVBoxLayout(self)
+        t = self.table = QtWidgets.QTableWidget(len(rows), len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        t.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection if multi
+                           else QtWidgets.QAbstractItemView.SingleSelection)
+        for i, row in enumerate(rows):
+            for j, val in enumerate(row):
+                t.setItem(i, j, QtWidgets.QTableWidgetItem(str(val)))
+        t.horizontalHeader().setStretchLastSection(True)
+        t.resizeColumnsToContents()
+        t.itemDoubleClicked.connect(lambda *_: self.accept())
+        if rows:
+            t.selectRow(0)
+        lay.addWidget(t)
+        if copy:
+            b = QtWidgets.QPushButton("复制到剪贴板")
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(
+                "\t".join(headers) + "\n" + "\n".join("\t".join(map(str, r)) for r in rows)))
+            lay.addWidget(b)
+        _button_box(self, lay)
+
+    def rows(self):
+        return sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})
+
+
+class StatsDialog(QtWidgets.QDialog):
+    """Clampfit 的 Analyze ▸ Statistics（简化版）：选区间、基线、峰的方向、通道和 sweep。"""
+
+    def __init__(self, view, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("统计 (Statistics)")
+        form = QtWidgets.QFormLayout(self)
+        placed = {k for k, v in view.cursor_pos.items() if v is not None}
+        self.region = QtWidgets.QComboBox()
+        self.region.addItems(["Cursor 1–2", "Cursor 3–4", "当前视野"])
+        self.region.setCurrentIndex(0 if {1, 2} <= placed else 1 if {3, 4} <= placed else 2)
+        if view._last_pair == (3, 4) and {3, 4} <= placed:
+            self.region.setCurrentIndex(1)
+        form.addRow("统计区间", self.region)
+        self.base = QtWidgets.QComboBox()
+        self.base.addItems(["不减基线", "Cursor 3–4 平均", "Cursor 1–2 平均", "固定值"])
+        if {3, 4} <= placed and self.region.currentIndex() == 0:
+            self.base.setCurrentIndex(1)
+        self.base_val = QtWidgets.QLineEdit("0")
+        self.base_val.setValidator(QtGui.QDoubleValidator())
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.base, 1)
+        row.addWidget(self.base_val)
+        form.addRow("基线", row)
+        self.pol = QtWidgets.QComboBox()
+        self.pol.addItems(["正向峰（最大值）", "负向峰（最小值）", "绝对值最大"])
+        form.addRow("峰的方向", self.pol)
+        self.chans = QtWidgets.QComboBox()
+        self.chans.addItems([f"当前通道（{view.names[view.active_ch]}）", "全部显示的通道"])
+        form.addRow("通道", self.chans)
+        self.sweeps = QtWidgets.QComboBox()
+        if view.continuous:
+            self.sweeps.addItems(["整段（拼接 / 连续显示）"])
+        else:
+            self.sweeps.addItems(["当前 sweep", f"显示中的 sweep（{len(view.shown_sweeps())} 条）",
+                                  f"全部 sweep（{view.data.sweep_count} 条）"])
+            self.sweeps.setCurrentIndex(1 if len(view.shown_sweeps()) > 1 else 0)
+        form.addRow("Sweep", self.sweeps)
+        _button_box(self, form)
+
+    def options(self):
+        return dict(region=self.region.currentIndex(), base=self.base.currentIndex(),
+                    base_val=float(self.base_val.text() or 0), pol=("pos", "neg", "abs")[self.pol.currentIndex()],
+                    all_ch=self.chans.currentIndex() == 1, sweeps=self.sweeps.currentIndex())
+
+
+class ResultsWindow(QtWidgets.QWidget):
+    """结果表（Clampfit 的 Results 窗口）：每次统计往后追加，可以复制、存 CSV、清空。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, QtCore.Qt.Window)
+        self.setWindowTitle("结果 (Results)")
+        self.resize(1100, 380)
+        lay = QtWidgets.QVBoxLayout(self)
+        self.table = QtWidgets.QTableWidget(0, len(STAT_COLUMNS))
+        self.table.setHorizontalHeaderLabels(STAT_COLUMNS)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        lay.addWidget(self.table)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (("复制全部", self.copy_all), ("复制选中行", self.copy_selected), ("存成 CSV…", self.save_csv),
+                         ("清空", lambda: self.table.setRowCount(0))):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        QtGui.QShortcut(QtGui.QKeySequence.Copy, self, self.copy_selected)
+
+    def add_rows(self, rows):
+        t = self.table
+        for r in rows:
+            i = t.rowCount()
+            t.insertRow(i)
+            for j, v in enumerate(r):
+                it = QtWidgets.QTableWidgetItem(v if isinstance(v, str) else fmt(v, 6) if isinstance(v, float) else str(v))
+                if not isinstance(v, str):
+                    it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                t.setItem(i, j, it)
+        t.resizeColumnsToContents()
+        t.scrollToBottom()
+
+    def _text(self, rows, sep="\t"):
+        out = [sep.join(STAT_COLUMNS)]
+        for i in rows:
+            out.append(sep.join(self.table.item(i, j).text() if self.table.item(i, j) else ""
+                                for j in range(len(STAT_COLUMNS))))
+        return "\n".join(out)
+
+    def copy_all(self):
+        QtWidgets.QApplication.clipboard().setText(self._text(range(self.table.rowCount())))
+
+    def copy_selected(self):
+        rows = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()}) or range(self.table.rowCount())
+        QtWidgets.QApplication.clipboard().setText(self._text(rows))
+
+    def save_csv(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 CSV", "results.csv", "CSV (*.csv)")
+        if path:
+            with open(path, "w", encoding="utf-8-sig") as f:
+                f.write(self._text(range(self.table.rowCount()), sep=",").replace("—", ""))
+
+
 # ============================================================ 单个文件视图
 def view_step(fn):
     """键盘 / 按钮 / 坐标轴框选这类一次性的视图变化：每次单独算一步缩放历史。"""
@@ -610,6 +1321,7 @@ def view_step(fn):
 
 class FileView(QtWidgets.QWidget):
     status = QtCore.Signal(str, int)
+    info = QtCore.Signal(str)  # 状态栏右下角：sweep / 通道信息（Clampfit 也放在右下角）
 
     def __init__(self, data: AbfData, state=None, parent=None):
         super().__init__(parent)
@@ -625,6 +1337,23 @@ class FileView(QtWidgets.QWidget):
         self.y_follow = st.get("y_follow", False)
         self.show_overview = st.get("show_overview", True)
         self.cursor_pos = dict(st.get("cursor_pos", {}))
+        n = data.sweep_count
+        sel = st.get("sweep_sel")
+        # Select Sweeps 选中的 sweep；overlay_all = 叠加时无视选择、显示全部（Enter 在三者之间切换）
+        self.sweep_sel = np.array(sel, dtype=bool) if sel is not None and len(sel) == n else np.ones(n, dtype=bool)
+        if not self.sweep_sel.any():
+            self.sweep_sel[:] = True
+        self.overlay_all = st.get("overlay_all", True)
+        self.active_ch = int(np.clip(st.get("active_ch", 0), 0, data.nch - 1))
+        self.dist = {int(k): float(v) for k, v in (st.get("dist") or {}).items() if 0 <= int(k) < data.nch}
+        self.cursor_boxes = st.get("cursor_boxes", True)
+        self.color_mode = st.get("color_mode", "clampfit")
+        self.show_grid = st.get("show_grid", False)
+        self.active_cursor = None   # 有焦点的 cursor：方向键移动它
+        self._last_move = None      # F4 重复的相对移动 (cursor, kind, amount)
+        self._cursor_tag = {}       # cursor -> 上次移到的 tag
+        self._pen_key = None
+        self.show_average = False
         self.mouse_x = None
         self._last_pair = (1, 2)
         self._syncing = False
@@ -635,6 +1364,7 @@ class FileView(QtWidgets.QWidget):
         self._stable_view = None
         self._restoring = False
         self._bands = {}  # viewbox -> (plot, x 选区带, y 选区带)
+        self._seps = []   # 各绘图区里的 sweep 分隔线（拼接显示）
         self._action_depth = 0
         self._settle_timer = QtCore.QTimer(self, singleShot=True, interval=400)
         self._settle_timer.timeout.connect(self._settle_view)
@@ -675,6 +1405,9 @@ class FileView(QtWidgets.QWidget):
         return dict(continuous=self.continuous, overlay=self.overlay, show_cmd=self.show_cmd,
                     cursors_on=self.cursors_on, rect_mode=self.rect_mode, cursor_pos=dict(self.cursor_pos),
                     y_follow=self.y_follow, show_overview=self.show_overview,
+                    sweep_sel=self.sweep_sel.tolist(), overlay_all=self.overlay_all, active_ch=self.active_ch,
+                    dist=dict(self.dist), cursor_boxes=self.cursor_boxes, color_mode=self.color_mode,
+                    show_grid=self.show_grid,
                     x_range=tuple(self.plots[0].vb.viewRange()[0]),
                     y_ranges=[tuple(p.vb.viewRange()[1]) for p in self.plots],
                     splitter=self.plot_split.sizes(), shape=self._shape())
@@ -690,10 +1423,12 @@ class FileView(QtWidgets.QWidget):
         vb = DataBox()
         vb.shift_clicked = self.bring_cursors
         vb.menu_requested = self._data_menu
+        vb.left_clicked = self._data_click
+        vb.double_clicked = lambda vb: self.window_properties()
         w = pg.PlotWidget(viewBox=vb, axisItems=axes)
         w.setBackground("w")
         p = w.getPlotItem()
-        p.showGrid(x=True, y=True, alpha=0.15)
+        p.showGrid(x=self.show_grid, y=self.show_grid, alpha=0.15)
         p.hideButtons()
         p.vb.disableAutoRange()
         p.vb.setMouseMode(pg.ViewBox.RectMode if self.rect_mode else pg.ViewBox.PanMode)
@@ -704,6 +1439,11 @@ class FileView(QtWidgets.QWidget):
         p.getAxis("bottom").add_button("right", "X 放大 ×2（左端不动）", lambda: self.zoom_x(0.5))
         w.setFocusPolicy(QtCore.Qt.NoFocus)
         w.scene().sigMouseMoved.connect(lambda pos, p=p: self._on_mouse(p, pos))
+        w.scene().sigMouseClicked.connect(lambda ev, p=p: self._plot_clicked(p))
+        sep = VLines(pg.mkPen("#7a7a7a", width=1, style=QtCore.Qt.DashLine))
+        sep.setZValue(4)
+        p.addItem(sep, ignoreBounds=True)
+        self._seps.append(sep)
         # 坐标轴框选时显示的半透明选区带
         bands = []
         for orient in ("vertical", "horizontal"):
@@ -728,15 +1468,18 @@ class FileView(QtWidgets.QWidget):
         self.plot_split.setHandleWidth(7)
         self.plot_split.setStyleSheet("QSplitter::handle { background: #d0d3d8; }"
                                       "QSplitter::handle:hover { background: #8aa4c8; }")
-        self.plot_widgets, self.plots, self.curves, self.ov_curves = [], [], [], []
+        self.plot_widgets, self.plots, self.curves, self.ov_curves, self.avg_curves = [], [], [], [], []
         for ch in range(d.nch):
             w, p = self._make_plot()
-            p.getAxis("left").setLabel(f"{self.names[ch]} ({a.adcUnits[ch]})", color=TRACE_COLORS[ch % 6])
             ov = pg.PlotCurveItem(pen=pg.mkPen((150, 150, 150, 110), width=1))
             p.addItem(ov)
             c = pg.PlotCurveItem(pen=pg.mkPen(TRACE_COLORS[ch % 6], width=1))
             c.setZValue(10)
             p.addItem(c)
+            avg = pg.PlotCurveItem(pen=pg.mkPen("#0a9d3c", width=2))
+            avg.setZValue(12)
+            p.addItem(avg)
+            self.avg_curves.append(avg)
             if ch > 0:
                 p.setXLink(self.plots[0])
             self.plot_widgets.append(w)
@@ -764,7 +1507,13 @@ class FileView(QtWidgets.QWidget):
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(2)
         ll.addWidget(self._build_toolbar())
-        ll.addWidget(self.plot_split, 1)
+        self.plot_area = QtWidgets.QWidget()
+        pl = QtWidgets.QVBoxLayout(self.plot_area)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(0)
+        pl.addWidget(self._build_cursor_bar())
+        pl.addWidget(self.plot_split, 1)
+        ll.addWidget(self.plot_area, 1)
         ll.addWidget(self._build_overview())
         hsplit.addWidget(left)
 
@@ -774,22 +1523,70 @@ class FileView(QtWidgets.QWidget):
         for p in self.plots[1:]:
             p.vb.sigRangeChanged.connect(lambda *_: self._sync_range_fields())
 
-        hsplit.addWidget(self._build_panel())
+        self.panel = self._build_panel()
+        hsplit.addWidget(self.panel)
         hsplit.setStretchFactor(0, 1)
         hsplit.setStretchFactor(1, 0)
         hsplit.setSizes([1000, 370])
         self._update_x_axes()
+        self._update_signal_bars()
+
+    def _build_cursor_bar(self):
+        box = self.bar_box = CursorBarBox()
+        box.menu_requested = lambda pos: self._cursor_menu(self.active_cursor, pos)
+        box.double_clicked = lambda: self.cursor_properties(self.active_cursor)
+        w = pg.PlotWidget(viewBox=box)
+        w.setBackground(CURSOR_BAR_BG)
+        w.setFixedHeight(22)
+        w.setFocusPolicy(QtCore.Qt.NoFocus)
+        w.setToolTip("Cursor 条：拖三角手柄移动 cursor，单击选中（编号变红后可用方向键微调），\n"
+                     "双击 = cursor 属性，右键 = cursor 菜单")
+        p = self.bar_plot = w.getPlotItem()
+        p.hideButtons()
+        p.setMenuEnabled(False)
+        p.hideAxis("bottom")
+        ax = p.getAxis("left")
+        ax.setWidth(AXIS_WIDTH)
+        ax.setStyle(showValues=False, tickLength=0)
+        ax.setPen(pg.mkPen(CURSOR_BAR_BG))
+        p.layout.setContentsMargins(0, 0, 0, 0)
+        box.setYRange(0, 1, padding=0)
+        p.setXLink(self.plots[0])
+        self.bar_widget = w
+        return w
+
+    def _axis_text(self, ch):
+        return f"{self.names[ch]} ({self.abf.adcUnits[ch]})"
+
+    def _update_signal_bars(self):
+        """当前通道的信号栏变深（Clampfit 习惯），其余浅灰。"""
+        vis = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        for ch, p in enumerate(self.plots):
+            ax = p.getAxis("left")
+            active = ch == self.active_ch and len(vis) > 1
+            if self.color_mode == "clampfit":
+                color = "#ffffff" if active else "#000000"
+            else:
+                color = "#ffffff" if active else TRACE_COLORS[ch % 6]
+            ax.setLabel(self._axis_text(ch), color=color)
+            ax.set_bar(BAR_COLORS[1] if active else BAR_COLORS[0])
+        ax = self.cmd_plot.getAxis("left")
+        ax.set_bar(BAR_COLORS[0])
 
     def _build_toolbar(self):
+        """分析窗口工具栏：和 Clampfit 一样只放图标，鼠标停上去看说明。"""
         tb = QtWidgets.QToolBar()
-        tb.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
+        tb.setIconSize(QtCore.QSize(18, 18))
         tb.setFocusPolicy(QtCore.Qt.NoFocus)
-        tb.setStyleSheet("QToolBar { border: none; spacing: 1px; padding: 1px 4px; }"
-                         "QToolButton { padding: 2px 7px; }")
+        tb.setStyleSheet("QToolBar { border: none; border-bottom: 1px solid #c8c8c8; spacing: 1px; padding: 1px 4px;"
+                         " background: #ececec; } QToolButton { padding: 2px; }"
+                         " QToolButton:checked { background: #c9d6ea; border: 1px solid #8aa4c8; border-radius: 3px; }")
 
-        def act(text, tip, fn, checked=None):
-            a = QtGui.QAction(text, self)
+        def act(icon, tip, fn, checked=None):
+            a = QtGui.QAction(make_icon(icon), tip.split("：")[0].split("（")[0], self)
             a.setToolTip(tip)
+            a.setStatusTip(tip)
             if checked is None:
                 a.triggered.connect(lambda *_: fn())
             else:
@@ -799,23 +1596,47 @@ class FileView(QtWidgets.QWidget):
             tb.addAction(a)
             return a
 
-        self.act_undo = act("↶ 上一视图", "撤销缩放 / 平移，回到上一个视图（⌘Z 或 ⌫）", self.undo_view)
-        self.act_redo = act("↷", "重做（⇧⌘Z）", self.redo_view)
+        multi = self.data.sweep_count > 1
+        act("props", "窗口属性：颜色、网格、坐标范围…（双击绘图区）", self.window_properties)
         tb.addSeparator()
-        act("满量程", "Full Scale All Axes：X 全程 + Y 采集满量程（⇧A）", self.full_scale_all)
-        act("X 全程", "Full Scale X Axis：X 轴显示整个 sweep / 整个文件（X）", self.fit_x)
-        act("Y 自动", "Auto Scale All Y Axes：可见数据占满 Y 轴的 90%（Y）", self.fit_y)
-        act("全局适配", "X 全程 + 全部 Y 自动（A）", self.auto_all)
+        self.act_undo = act("undo", "上一视图：撤销缩放 / 平移（⌘Z）", self.undo_view)
+        self.act_redo = act("redo", "重做视图（⇧⌘Z）", self.redo_view)
         tb.addSeparator()
-        act("X ＋", "X 放大 ×2（↑）", lambda: self.zoom_x(0.5))
-        act("X －", "X 缩小 ×2（↓）", lambda: self.zoom_x(2.0))
-        act("Y ＋", "Y 放大 ×2（⇧↑）", lambda: self.zoom_y(0.5))
-        act("Y －", "Y 缩小 ×2（⇧↓）", lambda: self.zoom_y(2.0))
-        act("Cursor 之间", "Zoom Between Cursors：X 缩放到最近用过的一对 cursor 之间（B）", self.zoom_between_cursors)
+        act("fit_y", "Auto Scale All Y Axes：全部 Y 自动，可见数据占 90%（Y）", self.fit_y)
+        act("full_scale", "Full Scale All Axes：X 全程 + Y 采集满量程（⇧A）", self.full_scale_all)
+        act("fit_x", "Full Scale X Axis：X 轴显示整个 sweep / 整个文件（X）", self.fit_x)
+        act("auto_all", "全局适配：X 全程 + 全部 Y 自动（A）", self.auto_all)
+        act("between", "Zoom Between Cursors：X 缩放到最近用过的一对 cursor 之间（B）", self.zoom_between_cursors)
         tb.addSeparator()
-        self.act_follow = act("Y 跟随", "翻 sweep / 平移 / 缩放 X 时自动适配 Y（F）", self._set_y_follow, self.y_follow)
-        self.act_rect = act("框选缩放", "绘图区里左键拖动：框选缩放 ↔ 平移（Z）", self._set_rect, self.rect_mode)
-        self.act_overview = act("缩略图", "显示 / 隐藏底部缩略图（V）", self._set_overview, self.show_overview)
+        act("x_in", "X 放大 ×2，左端不动（↑）", lambda: self.zoom_x(0.5))
+        act("x_out", "X 缩小 ×2，左端不动（↓）", lambda: self.zoom_x(2.0))
+        act("y_in", "当前通道 Y 放大 ×2，以中间为准（⇧↑）", lambda: self.zoom_y(0.5))
+        act("y_out", "当前通道 Y 缩小 ×2，以中间为准（⇧↓）", lambda: self.zoom_y(2.0))
+        tb.addSeparator()
+        for icon, tip, fn in (("prev", "上一个 sweep（,）", lambda: self.step(-1)),
+                              ("next", "下一个 sweep（.）", lambda: self.step(+1)),
+                              ("sweep_list", "Toggle Sweep List：只看当前 / 选中的 / 全部 sweep（Enter）", self.toggle_sweep_list),
+                              ("select", "Select Sweeps：选择要显示的 sweep…", self.select_sweeps),
+                              ("hide", "Hide Sweep：隐藏当前 sweep（⌫）", self.hide_sweep),
+                              ("distribute", "Distribute Traces：叠加的 sweep 上下错开…", self.distribute_dialog)):
+            act(icon, tip, fn).setEnabled(multi)
+        tb.addSeparator()
+        for icon, tip, k in (("sig_prev", "上一个通道（⇧PgUp）", -1), ("sig_next", "下一个通道（⇧PgDn）", +1)):
+            act(icon, tip, lambda k=k: self.cycle_signal(k)).setEnabled(self.data.nch > 1)
+        tb.addSeparator()
+        self.act_boxes = act("boxes", "Cursor 数值框：在 cursor 旁边显示时间、样点号和数值", self.set_cursor_boxes,
+                             self.cursor_boxes)
+        act("bring", "Bring Cursors：把 cursor 拉到视野内（⇧ + 单击绘图区）", self.bring_cursors)
+        tb.addSeparator()
+        act("stats", "Statistics：cursor 之间的统计（峰值、面积、上升时间…）", self.statistics)
+        self.act_average = act("average", "Average Traces：叠加显示的 sweep 的平均（绿色）", self._set_average, False)
+        self.act_average.setEnabled(multi)
+        tb.addSeparator()
+        self.act_follow = act("follow", "Y 跟随：翻 sweep / 平移 / 缩放 X 时自动适配 Y（F）", self._set_y_follow, self.y_follow)
+        self.act_rect = act("rect", "框选缩放：绘图区里左键拖动 = 框选缩放，否则平移（Z）", self._set_rect, self.rect_mode)
+        self.act_overview = act("overview", "缩略图：显示 / 隐藏底部缩略图拉条（V）", self._set_overview, self.show_overview)
+        act("panel", "信息面板：显示 / 隐藏右侧面板（P）",
+            lambda: self.window().toggle_panel() if hasattr(self.window(), "toggle_panel") else None)
         self._update_hist_actions()
         return tb
 
@@ -880,8 +1701,8 @@ class FileView(QtWidgets.QWidget):
         self.sweep_spin.valueChanged.connect(lambda v: self.set_sweep(v - 1))
         gl.addWidget(self.sweep_spin, 0, 0)
         gl.addWidget(QtWidgets.QLabel(f"/ {d.sweep_count}"), 0, 1)
-        self.cb_cont = QtWidgets.QCheckBox("连续模式 (T)")
-        self.cb_overlay = QtWidgets.QCheckBox("叠加全部 (O)")
+        self.cb_cont = QtWidgets.QCheckBox("拼接显示 (T)" if d.sweep_count > 1 else "连续显示")
+        self.cb_overlay = QtWidgets.QCheckBox("叠加多条 sweep (O / Enter)")
         self.cb_cmd = QtWidgets.QCheckBox("命令波形 (C)")
         for cb, val in ((self.cb_cont, self.continuous), (self.cb_overlay, self.overlay), (self.cb_cmd, self.show_cmd)):
             cb.setChecked(val)
@@ -894,6 +1715,19 @@ class FileView(QtWidgets.QWidget):
         gl.addWidget(self.cb_cont, 1, 0, 1, 2)
         gl.addWidget(self.cb_overlay, 2, 0, 1, 2)
         gl.addWidget(self.cb_cmd, 3, 0, 1, 2)
+        self.sweep_info = QtWidgets.QLabel()
+        self.sweep_info.setStyleSheet("color: #555; font-size: 11px;")
+        self.sweep_info.setWordWrap(True)
+        gl.addWidget(self.sweep_info, 4, 0, 1, 2)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (("选择 sweep…", self.select_sweeps), ("隐藏当前 ⌫", self.hide_sweep),
+                         ("显示全部", self.show_all_sweeps)):
+            b = QtWidgets.QPushButton(text)
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setEnabled(d.sweep_count > 1)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            row.addWidget(b)
+        gl.addLayout(row, 5, 0, 1, 2)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox("通道")
@@ -981,7 +1815,7 @@ class FileView(QtWidgets.QWidget):
             if p is last:
                 ax.setStyle(showValues=True)
                 ax.setHeight(None)
-                ax.setLabel("Time (s)" + ("  [连续]" if self.continuous else ""))
+                ax.setLabel("Time (s)" + ("  [拼接]" if self.continuous and self.data.sweep_count > 1 else ""))
             else:
                 ax.setStyle(showValues=False)
                 ax.setLabel("")
@@ -990,6 +1824,11 @@ class FileView(QtWidgets.QWidget):
     def _channel_visibility(self):
         for w, cb in zip(self.plot_widgets, self.ch_checks):
             w.setVisible(cb.isChecked())
+        if not self.ch_checks[self.active_ch].isChecked():
+            vis = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+            if vis:
+                self.active_ch = vis[0]
+        self._update_signal_bars()
         self._update_x_axes()
         self._redraw_curves()
         self._refresh_overview()
@@ -1010,6 +1849,30 @@ class FileView(QtWidgets.QWidget):
             return 0.0, d.npts / d.fs
         return 0.0, d.sweep_lens[self.sweep] / d.fs
 
+    def shown_sweeps(self):
+        """正在显示的 sweep（Clampfit 的 Toggle Sweep List：只看当前 / Select Sweeps 选中的 / 全部）。"""
+        if self.continuous or not self.overlay:
+            return [self.sweep]
+        if self.overlay_all:
+            return list(range(self.data.sweep_count))
+        return [int(s) for s in np.flatnonzero(self.sweep_sel)]
+
+    def _nav_sweeps(self):
+        """, / . 能走到的 sweep：叠加全部时是全部，否则是选中的那些。"""
+        if self.overlay and self.overlay_all:
+            return np.arange(self.data.sweep_count)
+        return np.flatnonzero(self.sweep_sel)
+
+    def _multi(self):
+        return not self.continuous and len(self.shown_sweeps()) > 1
+
+    def _offsets(self, ch, shown):
+        """Distribute Traces：第 i 条显示的 sweep 往下错开 i × 间距（第一条在最上面）。"""
+        dd = self.dist.get(ch)
+        if not dd or len(shown) < 2 or self.continuous:
+            return {}
+        return {s: -i * dd for i, s in enumerate(shown)}
+
     def _index_at(self, t):
         s0, n, xoff = self._segments()[0]
         return s0 + int(np.clip(round((t - xoff) * self.data.fs), 0, n - 1))
@@ -1021,6 +1884,10 @@ class FileView(QtWidgets.QWidget):
 
     def _content_changed(self):
         """sweep / 模式变化：重画曲线、tag、标题、读数。"""
+        d = self.data
+        seps = d.sweep_starts[1:] / d.fs if self.continuous and d.sweep_count > 1 else []
+        for sep in self._seps:
+            sep.set_x(seps)
         self._redraw_curves()
         self._draw_tags()
         self._update_title()
@@ -1033,25 +1900,31 @@ class FileView(QtWidgets.QWidget):
         xa, xb = vb.viewRange()[0]
         width = max(int(vb.width()), 200)
         s0, n, xoff = self._segments()[0]
+        shown = self.shown_sweeps()
+        multi = not self.continuous and len(shown) > 1
+        self._apply_pens()
         for ch in range(d.nch):
             if not self.ch_checks[ch].isChecked():
                 continue
+            off = self._offsets(ch, shown) if multi else {}
             r = d.envelope(ch, s0, n, xoff, xa, xb, width)
             if r is None:
                 self.curves[ch].setData([], [])
                 self.disp[ch] = (np.array([]), np.array([]))
             else:
+                if off.get(self.sweep):
+                    r = (r[0], r[1] + np.float32(off[self.sweep]))
                 self.curves[ch].setData(r[0], r[1], skipFiniteCheck=True)
                 self.disp[ch] = r
-            if self.overlay and not self.continuous:
+            if multi:
                 xs, ys = [], []
-                for s in range(d.sweep_count):
+                for s in shown:
                     if s == self.sweep:
                         continue
                     rr = d.envelope(ch, int(d.sweep_starts[s]), int(d.sweep_lens[s]), 0.0, xa, xb, width)
                     if rr is not None:
                         xs += [rr[0], [np.nan]]
-                        ys += [rr[1], [np.nan]]
+                        ys += [rr[1] + np.float32(off.get(s, 0.0)), [np.nan]]
                 if xs:
                     X, Y = np.concatenate(xs), np.concatenate(ys).astype(np.float32)
                     self.ov_curves[ch].setData(X, Y, connect="finite")
@@ -1061,6 +1934,12 @@ class FileView(QtWidgets.QWidget):
             else:
                 self.ov_curves[ch].setData([], [])
                 self.disp_overlay.pop(ch, None)
+            ac = self.avg_curves[ch]
+            if multi and self.show_average:
+                r = env_from_array(self.average_trace(ch), 0.0, d.fs, xa, xb, width)
+                ac.setData(*(r if r is not None else ([], [])))
+            elif ac.getData()[0] is not None and len(ac.getData()[0]):
+                ac.setData([], [])
 
         if self.show_cmd:
             for ch, cc in enumerate(self.cmd_curves):
@@ -1098,14 +1977,47 @@ class FileView(QtWidgets.QWidget):
             if self.show_cmd:
                 self._fit_cmd_y()
 
+    def _apply_pens(self):
+        """Clampfit 配色：当前 sweep 红、其余黑；连续 / 拼接显示全黑。也可以换成按通道上色。"""
+        key = (self.color_mode, self.continuous)
+        if key == self._pen_key:
+            return
+        self._pen_key = key
+        for ch, (c, ov) in enumerate(zip(self.curves, self.ov_curves)):
+            if self.color_mode == "clampfit":
+                c.setPen(pg.mkPen("#000000" if self.continuous else SEL_COLOR, width=1))
+                ov.setPen(pg.mkPen(OTHER_PEN, width=1))
+            else:
+                c.setPen(pg.mkPen(TRACE_COLORS[ch % 6], width=1))
+                ov.setPen(pg.mkPen((150, 150, 150, 110), width=1))
+
     def _update_title(self):
+        self.plots[0].setTitle(None)
+        self._update_status()
+
+    def info_text(self):
         d = self.data
-        name = os.path.basename(d.path)
+        name = self.names[self.active_ch]
         if self.continuous:
-            t = f"{name}   连续 {d.npts / d.fs:.3f} s"
+            t = f"{'拼接' if d.sweep_count > 1 else '连续'} {d.npts / d.fs:.3f} s"
+            if d.sweep_count > 1:
+                t += f" · {d.sweep_count} 条 sweep"
         else:
-            t = f"{name}   sweep {self.sweep + 1} / {d.sweep_count}" + ("   (叠加)" if self.overlay else "")
-        self.plots[0].setTitle(t, size="10pt")
+            shown = self.shown_sweeps()
+            t = f"Sweep {self.sweep + 1} / {d.sweep_count}"
+            if len(shown) > 1:
+                t += f"（显示 {len(shown)} 条）"
+            elif not self.sweep_sel.all():
+                t += f"（列表 {int(self.sweep_sel.sum())} 条）"
+        if d.nch > 1:
+            t += f"   当前通道 {name}"
+        return t
+
+    def _update_status(self):
+        t = self.info_text()
+        if hasattr(self, "sweep_info"):
+            self.sweep_info.setText(t)
+        self.info.emit(t)
 
     def _tag_x(self, i):
         a, d = self.abf, self.data
@@ -1127,13 +2039,14 @@ class FileView(QtWidgets.QWidget):
             x = self._tag_x(i)
             if x is None:
                 continue
+            color = "#e67e22" if i == self._current_tag else "#8e44ad"  # 选中的 tag 换颜色（同 Clampfit）
             for j, p in enumerate(self.plots + [self.cmd_plot]):
                 kw = {}
                 if j == 0:
-                    kw = dict(label=c, labelOpts=dict(position=0.92, color="#8e44ad",
+                    kw = dict(label=c, labelOpts=dict(position=0.92, color=color,
                                                        fill=(255, 255, 255, 200), movable=False))
                 ln = pg.InfiniteLine(pos=x, angle=90, movable=False,
-                                     pen=pg.mkPen("#8e44ad", width=1, style=QtCore.Qt.DotLine), **kw)
+                                     pen=pg.mkPen(color, width=1, style=QtCore.Qt.DotLine), **kw)
                 ln.setZValue(5)
                 p.addItem(ln)
                 self.tag_items.append((p, ln))
@@ -1150,23 +2063,42 @@ class FileView(QtWidgets.QWidget):
             w = hi - lo
             self.cursor_pos = {1: lo + 0.3 * w, 2: lo + 0.6 * w, 3: None, 4: None}
         self.cursor_lines = {}
+        self.cursor_bar_lines = {}
+        self.cursor_boxes_items = {}   # k -> [(ch, InfLineLabel)]：数值框
         for k, (color, style) in CURSOR_STYLE.items():
             self.cursor_lines[k] = []
+            self.cursor_boxes_items[k] = []
+            x = self.cursor_pos.get(k) or 0.0
+            # cursor 条里的三角手柄 + 编号
+            bl = pg.InfiniteLine(pos=x, angle=90, movable=True, pen=pg.mkPen(color, width=1),
+                                 hoverPen=pg.mkPen(color, width=2), label=str(k),
+                                 labelOpts=dict(position=0.45, color="#000000", anchors=[(-0.15, 0.5), (-0.15, 0.5)]))
+            bl.addMarker("v", position=0.75, size=11)
+            bl.setZValue(20)
+            self.bar_plot.addItem(bl, ignoreBounds=True)
+            self.cursor_bar_lines[k] = bl
+            self.cursor_lines[k].append(bl)
             for p in self.plots + [self.cmd_plot]:
-                top = p is self.plots[0]
+                ch = self.plots.index(p) if p in self.plots else None
                 ln = pg.InfiniteLine(
-                    pos=self.cursor_pos.get(k) or 0.0, angle=90, movable=True,
+                    pos=x, angle=90, movable=True,
                     pen=pg.mkPen(color, width=1.5, style=style),
                     hoverPen=pg.mkPen(color, width=3, style=style),
-                    label=str(k) if top else None,
-                    labelOpts=dict(position=0.03, color=color, fill=(255, 255, 255, 220)) if top else None)
+                    label="" if ch is not None else None,
+                    labelOpts=dict(position=0.97 - 0.09 * (k - 1), color="#000000", movable=True,
+                                   fill=(255, 255, 255, 225), border=pg.mkPen(color),
+                                   anchors=[(0, 0), (0, 0)]) if ch is not None else None)
                 ln.setZValue(20)
-                ln.sigPositionChanged.connect(lambda line, k=k: self._cursor_moved(k, line))
+                if ch is not None:
+                    self.cursor_boxes_items[k].append((ch, ln.label))
                 p.addItem(ln, ignoreBounds=True)
                 self.cursor_lines[k].append(ln)
+            for ln in self.cursor_lines[k]:
+                ln.sigPositionChanged.connect(lambda line, k=k: self._cursor_moved(k, line))
+                ln.sigClicked.connect(lambda line, ev, k=k: self._cursor_clicked(k, ev))
         self.delta_labels = []
         for pair, color in (((1, 2), CURSOR_STYLE[1][0]), ((3, 4), CURSOR_STYLE[3][0])):
-            ti = pg.TextItem("", color=color, anchor=(0.5, 0), fill=pg.mkBrush(255, 255, 255, 225),
+            ti = pg.TextItem("", color=color, anchor=(0.5, 1), fill=pg.mkBrush(255, 255, 255, 225),
                              border=pg.mkPen(color))
             ti.setZValue(30)
             self.plots[0].addItem(ti, ignoreBounds=True)
@@ -1175,9 +2107,11 @@ class FileView(QtWidgets.QWidget):
 
     def _refresh_cursor_visibility(self):
         for k, lines in self.cursor_lines.items():
-            vis = self.cursors_on and self.cursor_pos.get(k) is not None
+            placed = self.cursor_pos.get(k) is not None
             for ln in lines:
-                ln.setVisible(vis)
+                # cursor 条里的手柄一直在（同 Clampfit：竖线可以隐藏，手柄不隐藏）
+                ln.setVisible(placed and (self.cursors_on or ln is self.cursor_bar_lines[k]))
+        self._update_cursor_boxes()
         self._update_delta_labels()
         self._schedule_readout()
 
@@ -1192,8 +2126,24 @@ class FileView(QtWidgets.QWidget):
             if ln is not line:
                 ln.setValue(x)
         self._syncing = False
+        if self.active_cursor != k:
+            self._set_active_cursor(k)
+        if not self.cursors_on:
+            self.cursors_on = True
+            self._refresh_cursor_visibility()
         self._update_delta_labels()
         self._schedule_readout()
+
+    def _cursor_clicked(self, k, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            ev.accept()
+            self._set_active_cursor(k)
+            if ev.double():
+                self.cursor_properties(k)
+        elif ev.button() == QtCore.Qt.RightButton:
+            ev.accept()
+            self._set_active_cursor(k)
+            self._cursor_menu(k, ev.screenPos().toPoint())
 
     def _set_cursor(self, k, x):
         self.cursor_pos[k] = x
@@ -1203,14 +2153,101 @@ class FileView(QtWidgets.QWidget):
             ln.setValue(x)
         self._syncing = False
 
+    def _set_active_cursor(self, k):
+        """有焦点的 cursor：编号变红（同 Clampfit），方向键移动它。None = 没有焦点。"""
+        self.active_cursor = k
+        for kk, bl in self.cursor_bar_lines.items():
+            bl.label.setColor(SEL_COLOR if kk == k else "#000000")
+            bl.setPen(pg.mkPen(CURSOR_STYLE[kk][0], width=2.5 if kk == k else 1))
+
     def place_cursor(self, k):
+        """把 cursor 放到鼠标所在的时间点（鼠标不在图上就放在视野中间）。"""
         x = self.mouse_x
-        if x is None:
-            x0, x1 = self.plots[0].vb.viewRange()[0]
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        if x is None or not x0 <= x <= x1:
             x = (x0 + x1) / 2
+        lo, hi = self._x_extent()
+        self._set_cursor(k, float(np.clip(x, lo, hi)))
+        self.cursors_on = True
+        self._set_active_cursor(k)
+        self._refresh_cursor_visibility()
+
+    def select_cursor(self, k):
+        """Clampfit：按数字键选中 cursor（编号变红），然后方向键移动。
+        这个 cursor 还没放、或者不在视野里，就先放到鼠标所在的位置。"""
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        pos = self.cursor_pos.get(k)
+        if pos is None or not x0 <= pos <= x1:
+            self.place_cursor(k)
+        else:
+            self._set_active_cursor(k)
+            if not self.cursors_on:
+                self.cursors_on = True
+                self._refresh_cursor_visibility()
+        self.status.emit(f"Cursor {k}：← → 移 1 像素，⇧← → 移 20 像素，⌘← → 移 1 个样点，Esc 取消选中", 3000)
+
+    def clear_cursor_focus(self):
+        self._set_active_cursor(None)
+
+    def arrow(self, k, kind="px"):
+        """方向键：有选中的 cursor 就移动它；没有的话 ← → 翻 sweep。"""
+        c = self.active_cursor
+        if c is None or self.cursor_pos.get(c) is None or not self.cursors_on:
+            if kind == "px":
+                self.step(k)
+            return
+        x = self.cursor_pos[c]
+        if kind == "sample":
+            x = (round(x * self.data.fs) + k) / self.data.fs
+        else:
+            x += k * (20 if kind == "big" else 1) * self.plots[0].vb.viewPixelSize()[0]
+        self.move_cursor_to(c, x)
+
+    def move_cursor_to(self, k, x, keep_in_view=True):
+        lo, hi = self._x_extent()
+        x = float(np.clip(x, lo, hi))
         self._set_cursor(k, x)
         self.cursors_on = True
+        if keep_in_view:
+            x0, x1 = self.plots[0].vb.viewRange()[0]
+            if not x0 <= x <= x1:
+                w = x1 - x0
+                if x < x0:
+                    self.plots[0].setXRange(x - 0.05 * w, x + 0.95 * w, padding=0)
+                else:
+                    self.plots[0].setXRange(x - 0.95 * w, x + 0.05 * w, padding=0)
         self._refresh_cursor_visibility()
+
+    def _update_cursor_boxes(self):
+        """Cursor 数值框：最上面的通道写时间、样点号和数值，其余通道只写数值（都是当前 sweep 的）。"""
+        if not hasattr(self, "cursor_boxes_items"):
+            return
+        d = self.data
+        vis = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        top = vis[0] if vis else None
+        for k, items in self.cursor_boxes_items.items():
+            t = self.cursor_pos.get(k)
+            for ch, lbl in items:
+                on = self.cursor_boxes and self.cursors_on and t is not None
+                if not on:
+                    lbl.setVisible(False)
+                    continue
+                i = self._index_at(t)
+                v = d.value(ch, i)
+                text = f"{fmt(v)} {self.abf.adcUnits[ch]}"
+                if ch == top:
+                    s0 = self._segments()[0][0]
+                    text = f"{k}: {fmt_time(t)}  #{i - s0}\n{text}"
+                lbl.format = text.replace("{", "{{").replace("}", "}}")
+                lbl.setVisible(True)
+                lbl.setText(text)
+
+    def set_cursor_boxes(self, on):
+        self.cursor_boxes = on
+        self._update_cursor_boxes()
+
+    def toggle_cursor_boxes(self):
+        self.set_cursor_boxes(not self.cursor_boxes)
 
     def toggle_cursors(self):
         self.cursors_on = not self.cursors_on
@@ -1228,7 +2265,7 @@ class FileView(QtWidgets.QWidget):
             ti.setText(f"Δt{a}{b} = {fmt_time(pb - pa)}")
             m = 0.08 * (x1 - x0)
             ti.setPos(float(np.clip((pa + pb) / 2, x0 + m, x1 - m)),
-                      y1 - (0.0 if a == 1 else 0.09) * (y1 - y0))
+                      y0 + (0.0 if a == 1 else 0.09) * (y1 - y0))  # 放在底部，免得挡住数值框
             ti.setVisible(True)
 
     def _schedule_readout(self):
@@ -1273,6 +2310,7 @@ class FileView(QtWidgets.QWidget):
 
     def _update_readout(self):
         self.cursor_text.setPlainText("\n".join(self._readout_lines()))
+        self._update_cursor_boxes()
 
     def readout_text(self):
         self._update_readout()
@@ -1291,12 +2329,18 @@ class FileView(QtWidgets.QWidget):
         if self.continuous and d.sweep_count > 1:
             t0 = d.sweep_starts[s] / d.fs
             self.plots[0].setXRange(t0, t0 + d.sweep_lens[s] / d.fs, padding=0)
+        if not self.sweep_sel[s] and not (self.overlay and self.overlay_all):
+            self.sweep_sel[s] = True  # 直接跳到列表外的 sweep：把它加回列表
         self.sweep = s
         if not self.continuous:
             self._content_changed()
+        self._sync_sweep_spin()
+
+    def _sync_sweep_spin(self):
         self.sweep_spin.blockSignals(True)
-        self.sweep_spin.setValue(s + 1)
+        self.sweep_spin.setValue(self.sweep + 1)
         self.sweep_spin.blockSignals(False)
+        self._update_status()
 
     @view_step
     def step(self, k):
@@ -1304,14 +2348,208 @@ class FileView(QtWidgets.QWidget):
             x0, x1 = self.plots[0].vb.viewRange()[0]
             w = (x1 - x0) * 0.5 * k
             self.plots[0].setXRange(x0 + w, x1 + w, padding=0)
+            return
+        nav = self._nav_sweeps()
+        cand = nav[nav > self.sweep] if k > 0 else nav[nav < self.sweep][::-1]
+        if len(cand):
+            self.set_sweep(int(cand[0]))
         else:
-            self.set_sweep(self.sweep + k)
+            self.status.emit("已经是最后一个 sweep" if k > 0 else "已经是第一个 sweep", 1500)
 
     def first_sweep(self):
-        self.set_sweep(0)
+        nav = self._nav_sweeps()
+        self.set_sweep(int(nav[0]) if len(nav) else 0)
 
     def last_sweep(self):
-        self.set_sweep(self.data.sweep_count - 1)
+        nav = self._nav_sweeps()
+        self.set_sweep(int(nav[-1]) if len(nav) else self.data.sweep_count - 1)
+
+    def _ensure_active_listed(self):
+        """只显示选中的 sweep 时，当前 sweep 必须在列表里，不在就换成最近的一条。"""
+        if self.sweep_sel[self.sweep] or (self.overlay and self.overlay_all):
+            return
+        nav = np.flatnonzero(self.sweep_sel)
+        later = nav[nav >= self.sweep]
+        self.sweep = int(later[0] if len(later) else nav[-1])
+        self._sync_sweep_spin()
+
+    def _sync_overlay_box(self):
+        self.cb_overlay.blockSignals(True)
+        self.cb_overlay.setChecked(self.overlay)
+        self.cb_overlay.blockSignals(False)
+
+    def _need_sweeps(self):
+        if self.data.sweep_count <= 1:
+            self.status.emit("这个文件只有一条 sweep", 2000)
+            return False
+        if self.continuous:
+            self.status.emit("拼接显示下没有单独的 sweep，按 T 切回 sweep 显示", 2500)
+            return False
+        return True
+
+    def toggle_sweep_list(self):
+        """Enter：只看当前 sweep → 选中的那些 → 全部 → 只看当前（列表就是全部时跳过中间一步）。"""
+        if not self._need_sweeps():
+            return
+        subset = not self.sweep_sel.all()
+        if not self.overlay:
+            self.overlay, self.overlay_all = True, not subset
+        elif not self.overlay_all and subset:
+            self.overlay_all = True
+        else:
+            self.overlay = False
+        self._ensure_active_listed()
+        self._sync_overlay_box()
+        self._content_changed()
+        if not self.overlay:
+            msg = "只看当前 sweep"
+        elif self.overlay_all:
+            msg = f"显示全部 {self.data.sweep_count} 条 sweep"
+        else:
+            msg = f"显示选中的 {int(self.sweep_sel.sum())} 条 sweep"
+        self.status.emit(msg + "（Enter 切换）", 2000)
+
+    def hide_sweep(self):
+        """Clampfit 的 Hide Sweep（Del）：把当前 sweep 从列表里去掉，跳到下一条。"""
+        if not self._need_sweeps():
+            return
+        if self.overlay and self.overlay_all:
+            self.overlay_all = False
+        if self.sweep_sel.sum() <= 1:
+            self.status.emit("至少要留一条 sweep", 2000)
+            return
+        s = self.sweep
+        self.sweep_sel[s] = False
+        nav = np.flatnonzero(self.sweep_sel)
+        later = nav[nav > s]
+        self.sweep = int(later[0] if len(later) else nav[-1])
+        self._sync_sweep_spin()
+        self._content_changed()
+        self.status.emit(f"已隐藏 sweep {s + 1}（“选择 sweep…”或“显示全部”可以恢复）", 3000)
+
+    def show_all_sweeps(self):
+        if not self._need_sweeps():
+            return
+        self.sweep_sel[:] = True
+        self.overlay, self.overlay_all = True, True
+        self._sync_overlay_box()
+        self._content_changed()
+
+    def select_sweeps(self):
+        if not self._need_sweeps():
+            return
+        dlg = SweepSelectDialog(self.data.sweep_count, self.sweep_sel, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.apply_sweep_selection(dlg.selection())
+
+    def apply_sweep_selection(self, sel):
+        sel = np.asarray(sel, dtype=bool).copy()
+        if not sel.any():
+            sel[0] = True  # 同 Clampfit：一条都没选就显示第一条
+        self.sweep_sel = sel
+        self.overlay, self.overlay_all = True, bool(sel.all())
+        self._ensure_active_listed()
+        self._sync_overlay_box()
+        self._content_changed()
+        self.status.emit(f"显示 {int(sel.sum())} 条 sweep：{format_sweep_list(np.flatnonzero(sel))}", 3000)
+
+    def distribute_dialog(self):
+        if not self._need_sweeps():
+            return
+        ch = self.active_ch
+        y0, y1 = self.plots[ch].vb.viewRange()[1]
+        cur = self.dist.get(ch)
+        dlg = DistributeDialog(bool(self.dist), cur if cur else float(f"{(y1 - y0) * 0.1:.2g}"),
+                               self.abf.adcUnits[ch], self.names[ch], self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.apply_distribute(*dlg.result_values())
+
+    @view_step
+    def apply_distribute(self, on, scope, value):
+        if not on or value <= 0:
+            self.dist = {}
+        elif scope == "active":
+            self.dist[self.active_ch] = float(value)
+        else:  # 全部通道：按各通道当前可见 Y 范围的百分比
+            for ch, p in enumerate(self.plots):
+                y0, y1 = p.vb.viewRange()[1]
+                self.dist[ch] = float(value) / 100 * (y1 - y0)
+        if self.dist and not self._multi():
+            self.overlay = True
+            self._ensure_active_listed()
+            self._sync_overlay_box()
+        self._content_changed()
+        self.fit_y()
+
+    # ------------------------------------------------------------ 当前通道 / 单击选 sweep
+    def set_active_channel(self, ch):
+        if not 0 <= ch < self.data.nch or not self.ch_checks[ch].isChecked() or ch == self.active_ch:
+            return
+        self.active_ch = ch
+        self._update_signal_bars()
+        self._refresh_overview()
+        self._update_status()
+
+    def cycle_signal(self, k):
+        vis = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        if len(vis) < 2:
+            return
+        i = vis.index(self.active_ch) if self.active_ch in vis else 0
+        self.set_active_channel(vis[(i + k) % len(vis)])
+        self.status.emit(f"当前通道：{self._axis_text(self.active_ch)}", 1500)
+
+    def _plot_channel(self, vb):
+        for ch, p in enumerate(self.plots):
+            if p.vb is vb:
+                return ch
+        return None
+
+    def _plot_clicked(self, p):
+        if p in self.plots:
+            self.set_active_channel(self.plots.index(p))
+
+    def _data_click(self, vb, scene_pos):
+        self._set_active_cursor(None)
+        ch = self._plot_channel(vb)
+        if ch is None:
+            return
+        self.set_active_channel(ch)
+        pt = vb.mapSceneToView(scene_pos)
+        s = self.pick_sweep(ch, pt.x(), pt.y())
+        if s is not None and s != self.sweep:
+            self.set_sweep(s)
+            self.status.emit(f"选中 sweep {s + 1}", 2000)
+
+    def pick_sweep(self, ch, x, y, tol_px=6):
+        """单击选 sweep：在鼠标左右各几像素内，按屏幕上的距离（点到折线）找最近的那条显示中的 sweep。"""
+        shown = self.shown_sweeps()
+        if self.continuous or len(shown) < 2:
+            return None
+        d, vb = self.data, self.plots[ch].vb
+        px, py = (max(abs(v), 1e-30) for v in vb.viewPixelSize())
+        i = int(round(x * d.fs))
+        half = max(2, int(np.ceil((tol_px + 1) * px * d.fs)))
+        offs = np.arange(i - half, i + half + 1)
+        if len(offs) > 600:
+            offs = np.unique(np.linspace(i - half, i + half, 600).astype(np.int64))
+        sh = np.array(shown)
+        lens = d.sweep_lens[sh]
+        idx = d.sweep_starts[sh][:, None] + np.clip(offs[None, :], 0, lens[:, None] - 1)
+        vals = d.scale(ch, d.raw[idx, ch]).astype(np.float64)
+        off = self._offsets(ch, shown)
+        if off:
+            vals += np.array([off[s] for s in shown])[:, None]
+        X = np.broadcast_to((offs / d.fs - x) / px, vals.shape)
+        Y = (vals - y) / py
+        ax, ay, bx, by = X[:, :-1], Y[:, :-1], X[:, 1:], Y[:, 1:]
+        dx, dy = bx - ax, by - ay
+        t = np.clip(-(ax * dx + ay * dy) / np.maximum(dx * dx + dy * dy, 1e-12), 0, 1)
+        dist = np.hypot(ax + t * dx, ay + t * dy).min(1)
+        dist[(i < 0) | (i >= lens)] = np.inf
+        k = int(np.argmin(dist))
+        return int(sh[k]) if dist[k] <= tol_px else None
 
     @view_step
     def _set_continuous(self, on):
@@ -1327,6 +2565,7 @@ class FileView(QtWidgets.QWidget):
 
     def _set_overlay(self, on):
         self.overlay = on
+        self._ensure_active_listed()
         self._content_changed()
 
     def _default_split(self):
@@ -1378,8 +2617,84 @@ class FileView(QtWidgets.QWidget):
         if on:
             self._refresh_overview()
 
+    def set_color_mode(self, mode):
+        self.color_mode = mode
+        self._pen_key = None
+        self._update_signal_bars()
+        self._redraw_curves()
+
+    def set_grid(self, on):
+        self.show_grid = on
+        for p in self.plots + [self.cmd_plot]:
+            p.showGrid(x=on, y=on, alpha=0.15)
+
+    def window_properties(self):
+        """双击绘图区：窗口属性（对应 Clampfit 的 Analysis Window Properties，只做了常用的几项）。"""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("窗口属性 (Window Properties)")
+        form = QtWidgets.QFormLayout(dlg)
+        color = QtWidgets.QComboBox()
+        color.addItems(["Clampfit（当前 sweep 红、其余黑）", "按通道上色"])
+        color.setCurrentIndex(0 if self.color_mode == "clampfit" else 1)
+        form.addRow("曲线颜色", color)
+        checks = {}
+        for key, text, val in (("grid", "网格线", self.show_grid), ("boxes", "Cursor 数值框", self.cursor_boxes),
+                               ("cursors", "显示 cursor 竖线", self.cursors_on),
+                               ("overview", "底部缩略图", self.show_overview), ("follow", "Y 跟随", self.y_follow),
+                               ("cmd", "刺激命令波形", self.show_cmd)):
+            cb = QtWidgets.QCheckBox(text)
+            cb.setChecked(val)
+            form.addRow(cb)
+            checks[key] = cb
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        e = {}
+        for key, label, lo, hi in [("x", "X (s)", x0, x1)] + [
+                (ch, f"{self.names[ch]} ({self.abf.adcUnits[ch]})", *p.vb.viewRange()[1]) for ch, p in enumerate(self.plots)]:
+            a, b = QtWidgets.QLineEdit(f"{lo:.6g}"), QtWidgets.QLineEdit(f"{hi:.6g}")
+            for w in (a, b):
+                w.setValidator(QtGui.QDoubleValidator())
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(a)
+            row.addWidget(QtWidgets.QLabel("到"))
+            row.addWidget(b)
+            form.addRow(label, row)
+            e[key] = (a, b, lo, hi)
+        _button_box(dlg, form)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.set_color_mode("clampfit" if color.currentIndex() == 0 else "channel")
+        self.set_grid(checks["grid"].isChecked())
+        self.set_cursor_boxes(checks["boxes"].isChecked())
+        if checks["cursors"].isChecked() != self.cursors_on:
+            self.toggle_cursors()
+        for key, act in (("overview", self.act_overview), ("follow", self.act_follow)):
+            if act.isChecked() != checks[key].isChecked():
+                act.toggle()
+        if checks["cmd"].isChecked() != self.show_cmd:
+            self.cb_cmd.toggle()
+        ranges = {}
+        for key, (a, b, lo, hi) in e.items():
+            try:
+                va, vb_ = float(a.text()), float(b.text())
+            except ValueError:
+                continue
+            if vb_ > va and (abs(va - lo) > 1e-12 * max(1, abs(lo)) or abs(vb_ - hi) > 1e-12 * max(1, abs(hi))):
+                ranges[key] = (va, vb_)
+        if ranges:
+            self.set_ranges(ranges)
+
+    @view_step
+    def set_ranges(self, ranges):
+        for key, (a, b) in ranges.items():
+            if key == "x":
+                self.plots[0].setXRange(a, b, padding=0)
+            else:
+                self.plots[key].setYRange(a, b, padding=0)
+
     # ------------------------------------------------------------ 缩略图
     def _overview_channel(self):
+        if self.ch_checks[self.active_ch].isChecked():
+            return self.active_ch
         for ch, cb in enumerate(self.ch_checks):
             if cb.isChecked():
                 return ch
@@ -1503,12 +2818,39 @@ class FileView(QtWidgets.QWidget):
         if self.data.sweep_count > 1:
             m.addAction("上一个 sweep（,）", lambda: self.step(-1))
             m.addAction("下一个 sweep（.）", lambda: self.step(+1))
+            if not self.continuous:
+                m.addAction("切换 sweep 列表（Enter）", self.toggle_sweep_list)
+                m.addAction("选择 sweep… (Select Sweeps)", self.select_sweeps)
+                m.addAction("隐藏当前 sweep（⌫）", self.hide_sweep)
+                m.addAction("显示全部 sweep", self.show_all_sweeps)
+                m.addAction("错开排列… (Distribute Traces)", self.distribute_dialog)
+        if self.data.nch > 1:
+            m.addAction("上一个通道（⇧PgUp）", lambda: self.cycle_signal(-1))
+            m.addAction("下一个通道（⇧PgDn）", lambda: self.cycle_signal(+1))
+        m.addSeparator()
         m.addAction("把 cursor 拉到视野内（⇧ + 单击）", self.bring_cursors)
+        m.addAction("转到 cursor…", self.go_to_cursor)
+        if self.abf.tagComments:
+            m.addAction("转到 tag…", self.go_to_tag)
+        m.addAction("统计… (Statistics)", self.statistics)
         m.addSeparator()
         a = m.addAction("上一视图（⌘Z）", self.undo_view)
         a.setEnabled(bool(self._hist))
+        m.addAction("复制图像（⌘C）", self.copy_image)
         m.addAction("导出图片…", lambda: self._export(vb))
+        m.addAction("窗口属性…（双击绘图区）", self.window_properties)
         m.exec(pos)
+
+    def export_image(self):
+        self._export(self.plots[self.active_ch].vb)
+
+    def copy_image(self):
+        """把绘图区（cursor 条 + 各通道）作为图片复制到剪贴板，直接贴进 PPT / Word。"""
+        QtWidgets.QApplication.clipboard().setPixmap(self.plot_area.grab())
+        self.status.emit("图像已复制到剪贴板", 2000)
+
+    def toggle_average(self):
+        self.act_average.toggle()
 
     def _export(self, vb):
         scene = vb.scene()
@@ -1635,14 +2977,15 @@ class FileView(QtWidgets.QWidget):
 
     @view_step
     def zoom_y(self, f, vb=None):
-        for v in ([vb] if vb is not None else [p.vb for p in self.plots]):
+        """Y 放大 / 缩小（以中间为准）；不指定坐标轴就是当前通道（Clampfit 的键盘操作针对当前信号）。"""
+        for v in [vb if vb is not None else self.plots[self.active_ch].vb]:
             y0, y1 = v.viewRange()[1]
             c, h = (y0 + y1) / 2, (y1 - y0) / 2 * f
             v.setYRange(c - h, c + h, padding=0)
 
     @view_step
     def pan_y(self, k):
-        for p in self._visible_plot_items():
+        for p in [self.plots[self.active_ch]]:
             y0, y1 = p.vb.viewRange()[1]
             d = (y1 - y0) * 0.25 * k
             p.vb.setYRange(y0 + d, y1 + d, padding=0)
@@ -1681,6 +3024,213 @@ class FileView(QtWidgets.QWidget):
             self._set_cursor(k, x0 + (x1 - x0) * (i + 1) / (len(keys) + 1))
         self.cursors_on = True
         self._refresh_cursor_visibility()
+
+    # ------------------------------------------------------------ 分析
+    def statistics(self):
+        dlg = StatsDialog(self, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        rows = self.compute_statistics(**dlg.options())
+        if not rows:
+            return
+        win = self.window()
+        if hasattr(win, "show_results"):
+            win.show_results(rows)
+        else:
+            self._results = getattr(self, "_results", None) or ResultsWindow()
+            self._results.add_rows(rows)
+            self._results.show()
+
+    def compute_statistics(self, region=0, base=0, base_val=0.0, pol="pos", all_ch=False, sweeps=0):
+        d, cp = self.data, self.cursor_pos
+
+        def pair(a, b):
+            if cp.get(a) is None or cp.get(b) is None:
+                return None
+            return tuple(sorted((cp[a], cp[b])))
+
+        reg = pair(1, 2) if region == 0 else pair(3, 4) if region == 1 else tuple(self.plots[0].vb.viewRange()[0])
+        if reg is None:
+            self.status.emit("这对 cursor 还没放好", 2500)
+            return []
+        bpair = pair(3, 4) if base == 1 else pair(1, 2) if base == 2 else None
+        if base in (1, 2) and bpair is None:
+            self.status.emit("当基线的那对 cursor 还没放好", 2500)
+            return []
+        chans = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()] if all_ch else [self.active_ch]
+        if self.continuous:
+            segs = [(None, 0, d.npts)]
+        else:
+            ss = [self.sweep] if sweeps == 0 else self.shown_sweeps() if sweeps == 1 else range(d.sweep_count)
+            segs = [(s, int(d.sweep_starts[s]), int(d.sweep_lens[s])) for s in ss]
+        name = os.path.basename(d.path)
+        rows = []
+        for s, s0, n in segs:
+            i0 = s0 + int(np.clip(round(reg[0] * d.fs), 0, n - 1))
+            i1 = s0 + int(np.clip(round(reg[1] * d.fs), 0, n - 1)) + 1
+            for ch in chans:
+                b = base_val if base == 3 else 0.0
+                if bpair is not None:
+                    j0 = s0 + int(np.clip(round(bpair[0] * d.fs), 0, n - 1))
+                    j1 = s0 + int(np.clip(round(bpair[1] * d.fs), 0, n - 1)) + 1
+                    b = float(d.scaled(ch, j0, j1).mean(dtype=np.float64))
+                r = segment_stats(d.scaled(ch, i0, i1), d.fs, (i0 - s0) / d.fs, b, pol)
+                if r is None:
+                    continue
+                rows.append([name, "—" if s is None else s + 1, self.names[ch], self.abf.adcUnits[ch],
+                             (i0 - s0) / d.fs, (i1 - 1 - s0) / d.fs, r["base"], r["peak"], r["peak_t"], r["anti"],
+                             r["mean"], r["sd"], r["area"], r["rise"], r["hw"], r["up"], r["down"],
+                             r["max"], r["min"]])
+        return rows
+
+    def _set_average(self, on):
+        self.show_average = on
+        self._redraw_curves()
+        if on and not self._multi():
+            self.status.emit("平均只在叠加显示多条 sweep 时画（Enter / O）", 2500)
+
+    def average_trace(self, ch):
+        """显示中的 sweep 的逐点平均（按最短的 sweep 截齐），结果缓存。"""
+        d = self.data
+        shown = tuple(self.shown_sweeps())
+        key = (ch, shown)
+        if getattr(self, "_avg_key", None) != key:
+            n = int(min(d.sweep_lens[list(shown)]))
+            acc = np.zeros(n, dtype=np.float64)
+            for s in shown:
+                s0 = int(d.sweep_starts[s])
+                acc += d.raw[s0:s0 + n, ch]
+            self._avg = (acc / len(shown) * d.gain[ch] + d.offset[ch]).astype(np.float32)
+            self._avg_key = key
+        return self._avg
+
+    def save_average(self):
+        if not self._multi():
+            self.status.emit("先叠加显示要平均的 sweep（Enter / O，或“选择 sweep…”）", 3000)
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "存平均为 CSV", os.path.splitext(self.data.path)[0] + "_average.csv", "CSV (*.csv)")
+        if not path:
+            return
+        d = self.data
+        chans = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        cols = [self.average_trace(ch) for ch in chans]
+        n = min(len(c) for c in cols)
+        arr = np.column_stack([np.arange(n) / d.fs] + [c[:n] for c in cols])
+        head = "time (s)," + ",".join(f"{self.names[ch]} ({self.abf.adcUnits[ch]})" for ch in chans)
+        np.savetxt(path, arr, delimiter=",", header=head, comments="", fmt="%.7g")
+        self.status.emit(f"已保存 {len(self.shown_sweeps())} 条 sweep 的平均：{path}", 4000)
+
+    def cursor_properties(self, k=None):
+        dlg = CursorDialog(self, k or self.active_cursor or 1, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        mv = dlg.move()
+        if mv is None:
+            return
+        c, kind, rel, amount, keep = mv
+        if rel:
+            self._last_move = (c, kind, amount, keep)
+        self._do_move(c, kind, rel, amount, keep)
+
+    def repeat_move(self, sign=1):
+        """F4 / ⇧F4：重复上一次相对移动（Cursor 属性里设的），⇧ 反方向。"""
+        if self._last_move is None:
+            self.status.emit("先在 Cursor 属性（双击 cursor）里做一次“相对”移动，之后 F4 重复", 3000)
+            return
+        c, kind, amount, keep = self._last_move
+        self._do_move(c, kind, True, sign * amount, keep)
+
+    @view_step
+    def _do_move(self, c, kind, rel, amount, keep):
+        d = self.data
+        pos = self.cursor_pos.get(c)
+        if pos is None:
+            pos = sum(self.plots[0].vb.viewRange()[0]) / 2
+        if kind == "time":
+            x = pos + amount if rel else amount
+        elif kind == "sample":
+            x = (round(pos * d.fs) + amount) / d.fs if rel else amount / d.fs
+        else:
+            n = len(self.abf.tagComments)
+            if not n:
+                return
+            i = int(self._cursor_tag.get(c, -1) + amount) if rel else int(amount) - 1
+            if not 0 <= i < n:
+                self.status.emit("没有这个 tag", 2000)
+                return
+            self._cursor_tag[c] = i
+            if not self.continuous and d.sweep_count > 1:
+                self.set_sweep(int(np.floor(self.abf.tagSweeps[i])))
+            x = self._tag_x(i)
+            if x is None:
+                return
+        self._set_active_cursor(c)
+        self.move_cursor_to(c, x, keep_in_view=keep)
+
+    def go_to_cursor(self):
+        """Clampfit 的 Go to Cursor：把视野移到选中的 cursor（选几个就让它们都在视野里），X 缩放不变。"""
+        keys = [k for k in CURSOR_STYLE if self.cursor_pos.get(k) is not None]
+        if not keys:
+            self.status.emit("还没有放 cursor", 2000)
+            return
+        rows = [(f"Cursor {k}", f"{self.cursor_pos[k]:.6g}", fmt_time(self.cursor_pos[k])) for k in keys]
+        dlg = ListPickDialog("转到 cursor (Go to Cursor)", ["Cursor", "时间 (s)", ""], rows, multi=True, parent=self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted or not dlg.rows():
+            return
+        self.show_cursors([keys[i] for i in dlg.rows()])
+
+    @view_step
+    def show_cursors(self, keys):
+        xs = [self.cursor_pos[k] for k in keys]
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        w = x1 - x0
+        lo, hi = min(xs), max(xs)
+        if hi - lo <= 0.9 * w:
+            c = (lo + hi) / 2
+            self.plots[0].setXRange(c - w / 2, c + w / 2, padding=0)
+        else:
+            m = 0.05 * (hi - lo)
+            self.plots[0].setXRange(lo - m, hi + m, padding=0)
+        if len(keys) == 1:
+            self._set_active_cursor(keys[0])
+
+    def go_to_tag(self):
+        a = self.abf
+        n = len(a.tagComments)
+        if not n:
+            self.status.emit("这个文件没有 tag", 2000)
+            return
+        types = getattr(getattr(a, "_tagSection", None), "nTagType", None) or \
+            getattr(getattr(a, "_headerV1", None), "nTagType", None) or []
+        rows = []
+        for i in range(n):
+            sw = int(np.floor(a.tagSweeps[i])) + 1 if self.data.sweep_count > 1 else ""
+            ty = TAG_TYPES.get(types[i], str(types[i])) if i < len(types) and types[i] is not None else ""
+            rows.append((i + 1, sw, f"{a.tagTimesSec[i]:.4f}", ty, a.tagComments[i]))
+        dlg = ListPickDialog("转到 tag (Go to Tag)", ["Tag #", "Sweep #", "时间 (s)", "类型", "注释"], rows,
+                             copy=True, parent=self)
+        if self._current_tag is not None:
+            dlg.table.selectRow(self._current_tag)
+        if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.rows():
+            self.jump_to_tag(dlg.rows()[0])
+
+    def _cursor_menu(self, k, pos):
+        m = QtWidgets.QMenu(self)
+        k = k or 1
+        m.addAction(f"Cursor {k} 属性 / 移动到…（双击）", lambda: self.cursor_properties(k))
+        m.addAction("转到 cursor…（Go to Cursor）", self.go_to_cursor)
+        m.addAction("把 cursor 拉到视野内（⇧ + 单击）", self.bring_cursors)
+        m.addAction("把这个 cursor 放到视野中间", lambda: self.move_cursor_to(k, sum(self.plots[0].vb.viewRange()[0]) / 2))
+        m.addSeparator()
+        a = m.addAction("Cursor 数值框", self.toggle_cursor_boxes)
+        a.setCheckable(True)
+        a.setChecked(self.cursor_boxes)
+        a = m.addAction("显示 cursor 竖线（0）", self.toggle_cursors)
+        a.setCheckable(True)
+        a.setChecked(self.cursors_on)
+        m.addAction("复制 cursor 读数（⇧⌘C）", self.copy_readout)
+        m.exec(pos)
 
     @view_step
     def fit_x(self):
@@ -1782,6 +3332,7 @@ class FileView(QtWidgets.QWidget):
             return
         self.plots[0].setXRange(x - w / 2, x + w / 2, padding=0)
         self._current_tag = i
+        self._draw_tags()
         self.tag_list.setCurrentRow(i)
         self.status.emit(f"Tag {i + 1}: {a.tagComments[i]}  @ {a.tagTimesSec[i]:.3f} s", 4000)
 
@@ -1846,10 +3397,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.addWidget(self.tabs)
         self.setCentralWidget(self.stack)
         self.setAcceptDrops(True)
-        self._build_shortcuts()
-        hint = QtWidgets.QLabel("坐标轴上拖出一段 = 放大 · ⌘+拖动 = 区域缩放 · 右键 = 菜单 · ⌘Z 上一视图 · H 帮助")
-        hint.setStyleSheet("color: #888; font-size: 11px;")
-        self.statusBar().addPermanentWidget(hint)
+        self.results = None
+        self.show_panel = self.settings.value("show_panel", "false") in (True, "true")
+        self._build_menus()
+        self.info_label = QtWidgets.QLabel()
+        self.info_label.setStyleSheet("color: #333; font-size: 11px; padding-right: 8px;")
+        self.statusBar().addPermanentWidget(self.info_label)
 
         geo = self.settings.value("geometry")
         if geo is not None:
@@ -1860,11 +3413,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def view(self):
         return self.tabs.currentWidget()
 
-    def _build_shortcuts(self):
-        def sc(key, fn):
-            s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
-            s.setContext(QtCore.Qt.WindowShortcut)
-            s.activated.connect(fn)
+    def _build_menus(self):
+        """菜单栏：和 Clampfit 分析窗口一样是 文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助。
+        快捷键都挂在菜单项上（菜单里能看到），另有几个别名键用 QShortcut。"""
+        mb = self.menuBar()
+        self._check_actions = []  # (action, fn(view) -> bool)
+        self._view_actions = []   # 没有打开文件时变灰
 
         def v(method, *args):
             def f():
@@ -1873,63 +3427,198 @@ class MainWindow(QtWidgets.QMainWindow):
                     getattr(w, method)(*args)
             return f
 
-        sc(QtGui.QKeySequence.Open, self.open_dialog)
-        sc(QtGui.QKeySequence.Close, lambda: self.close_tab(self.tabs.currentIndex()))
-        sc(QtGui.QKeySequence.NextChild, lambda: self._cycle_tab(+1))
-        sc(QtGui.QKeySequence.PreviousChild, lambda: self._cycle_tab(-1))
-        if sys.platform == "darwin":
-            sc("Meta+Tab", lambda: self._cycle_tab(+1))
-            sc("Meta+Shift+Tab", lambda: self._cycle_tab(-1))
-        for i in range(1, 10):
-            sc(f"Ctrl+{i}", lambda i=i: self.tabs.setCurrentIndex(min(i, self.tabs.count()) - 1))
-        sc("[", lambda: self.step_file(-1))
-        sc("]", lambda: self.step_file(+1))
-        sc("I", v("show_header"))
-        sc("H", self.show_help)
-        sc("Left", v("step", -1))
-        sc("Right", v("step", +1))
-        sc("Home", v("first_sweep"))
-        sc("End", v("last_sweep"))
-        sc("T", v("toggle", "cont"))
-        sc("O", v("toggle", "overlay"))
-        sc("C", v("toggle", "cmd"))
-        sc("Up", v("zoom_x", 0.5))
-        sc("Down", v("zoom_x", 2.0))
-        sc("Shift+Up", v("zoom_y", 0.5))
-        sc("Shift+Down", v("zoom_y", 2.0))
-        sc("A", v("auto_all"))
-        sc("X", v("fit_x"))
-        sc("Y", v("fit_y"))
-        sc("Shift+A", v("full_scale_all"))
-        sc("B", v("zoom_between_cursors"))
-        sc("PgUp", v("pan_y", +1))
-        sc("PgDown", v("pan_y", -1))
-        sc("F5", v("_redraw_curves"))
-        # Clampfit 习惯：, / . 上一个 / 下一个 sweep（按不按 Shift 都行），F8 / ⇧F8 换文件，0 显隐 cursor
-        for key, k in ((",", -1), (".", +1), ("<", -1), (">", +1)):
-            sc(key, v("step", k))
-        sc("F8", lambda: self.step_file(+1))
-        sc("Shift+F8", lambda: self.step_file(-1))
-        sc("0", v("toggle_cursors"))
-        sc("Z", v("toggle_rect"))
-        sc("F", v("toggle_follow"))
-        sc("V", v("toggle_overview"))
-        sc(QtGui.QKeySequence.Undo, v("undo_view"))
-        sc("Backspace", v("undo_view"))
-        sc(QtGui.QKeySequence.Redo, v("redo_view"))
-        sc("K", v("toggle_cursors"))
+        def act(menu, text, fn, key=None, check=None, alias=(), needs_view=True, role=None):
+            a = QtGui.QAction(text, self)
+            if key:
+                a.setShortcut(QtGui.QKeySequence(key))
+            a.triggered.connect(lambda *_: (fn(), self._sync_checks()))
+            if check is not None:
+                a.setCheckable(True)
+                self._check_actions.append((a, check))
+            if role is not None:
+                a.setMenuRole(role)
+            menu.addAction(a)
+            self.addAction(a)
+            if needs_view:
+                self._view_actions.append(a)
+            for k in alias:
+                self._alias(k, fn)
+            return a
+
+        m = mb.addMenu("文件")
+        act(m, "打开…", self.open_dialog, QtGui.QKeySequence.Open, needs_view=False)
+        act(m, "关闭", lambda: self.close_tab(self.tabs.currentIndex()), QtGui.QKeySequence.Close)
+        m.addSeparator()
+        act(m, "下一个数据文件", lambda: self.step_file(+1), "F8", alias=("]",))
+        act(m, "上一个数据文件", lambda: self.step_file(-1), "Shift+F8", alias=("[",))
+        m.addSeparator()
+        act(m, "文件头信息…", v("show_header"), "I")
+        act(m, "导出图片…", v("export_image"), "Ctrl+E")
+        act(m, "存平均为 CSV…", v("save_average"))
+        act(m, "退出", self.close, QtGui.QKeySequence.Quit, needs_view=False, role=QtGui.QAction.QuitRole)
+
+        m = mb.addMenu("编辑")
+        self.act_undo = act(m, "撤销视图（上一视图）", v("undo_view"), QtGui.QKeySequence.Undo)
+        self.act_redo = act(m, "重做视图", v("redo_view"), QtGui.QKeySequence.Redo)
+        m.addSeparator()
+        act(m, "复制图像", v("copy_image"), QtGui.QKeySequence.Copy)
+        act(m, "复制 cursor 读数", v("copy_readout"), "Ctrl+Shift+C")
+
+        m = mb.addMenu("视图")
+        act(m, "拼接显示 (Concatenated)", v("toggle", "cont"), "T", check=lambda w: w.continuous)
+        m.addSeparator()
+        act(m, "上一个 sweep", v("step", -1), ",", alias=("<",))
+        act(m, "下一个 sweep", v("step", +1), ".", alias=(">",))
+        act(m, "第一个 sweep", v("first_sweep"), "Home")
+        act(m, "最后一个 sweep", v("last_sweep"), "End")
+        act(m, "切换 sweep 列表（Enter）", v("toggle_sweep_list"))
+        act(m, "叠加多条 sweep", v("toggle", "overlay"), "O", check=lambda w: w.overlay)
+        act(m, "选择 sweep…", v("select_sweeps"), "Ctrl+Shift+S")
+        act(m, "隐藏当前 sweep", v("hide_sweep"), "Backspace", alias=("Delete",))
+        act(m, "显示全部 sweep", v("show_all_sweeps"))
+        act(m, "错开排列 (Distribute Traces)…", v("distribute_dialog"))
+        m.addSeparator()
+        act(m, "上一个通道", v("cycle_signal", -1), "Shift+PgUp")
+        act(m, "下一个通道", v("cycle_signal", +1), "Shift+PgDown")
+        m.addSeparator()
+        z = m.addMenu("缩放")
+        act(z, "全部 Y 自动 (Auto Scale All Y)", v("fit_y"), "Y")
+        act(z, "全部满量程 (Full Scale All)", v("full_scale_all"), "Shift+A")
+        act(z, "X 全程 (Full Scale X)", v("fit_x"), "X")
+        act(z, "全局适配", v("auto_all"), "A")
+        act(z, "缩放到 cursor 之间", v("zoom_between_cursors"), "B")
+        z.addSeparator()
+        act(z, "X 放大", v("zoom_x", 0.5), "Up")
+        act(z, "X 缩小", v("zoom_x", 2.0), "Down")
+        act(z, "当前通道 Y 放大", v("zoom_y", 0.5), "Shift+Up")
+        act(z, "当前通道 Y 缩小", v("zoom_y", 2.0), "Shift+Down")
+        act(z, "当前通道 Y 上移", v("pan_y", +1), "PgUp")
+        act(z, "当前通道 Y 下移", v("pan_y", -1), "PgDown")
+        z.addSeparator()
+        act(z, "框选缩放（绘图区拖动）", v("toggle_rect"), "Z", check=lambda w: w.rect_mode)
+        act(z, "Y 跟随", v("toggle_follow"), "F", check=lambda w: w.y_follow)
+        m.addSeparator()
+        act(m, "刺激命令波形", v("toggle", "cmd"), "C", check=lambda w: w.show_cmd)
+        act(m, "缩略图拉条", v("toggle_overview"), "V", check=lambda w: w.show_overview)
+        act(m, "信息面板", self.toggle_panel, "P", check=lambda w: self.show_panel)
+        act(m, "网格线", lambda: self.view() and self.view().set_grid(not self.view().show_grid),
+            check=lambda w: w.show_grid)
+        act(m, "Clampfit 配色（当前 sweep 红、其余黑）",
+            lambda: self.view() and self.view().set_color_mode(
+                "channel" if self.view().color_mode == "clampfit" else "clampfit"),
+            check=lambda w: w.color_mode == "clampfit")
+        m.addSeparator()
+        act(m, "窗口属性…", v("window_properties"))
+        act(m, "刷新", v("_redraw_curves"), "F5")
+
+        m = mb.addMenu("分析")
+        act(m, "统计 (Statistics)…", v("statistics"), "Ctrl+Shift+T")
+        act(m, "平均叠加的 sweep (Average Traces)", v("toggle_average"), check=lambda w: w.show_average)
+        act(m, "存平均为 CSV…", v("save_average"))
+        m.addSeparator()
+        act(m, "结果窗口", self.show_results, needs_view=False)
+
+        m = mb.addMenu("工具")
+        c = m.addMenu("Cursors")
         for k in CURSOR_STYLE:
-            sc(str(k), v("place_cursor", k))
-        sc("G", v("next_tag", +1))
-        sc("Shift+G", v("next_tag", -1))
-        sc("Ctrl+Shift+C", v("copy_readout"))
+            act(c, f"选中 cursor {k}", v("select_cursor", k), str(k))
+        for k in CURSOR_STYLE:
+            act(c, f"cursor {k} 放到鼠标处", v("place_cursor", k), f"Alt+{k}", alias=(f"Meta+{k}",))
+        c.addSeparator()
+        act(c, "取消选中 cursor", v("clear_cursor_focus"), "Esc")
+        act(c, "显示 cursor 竖线", v("toggle_cursors"), "0", check=lambda w: w.cursors_on, alias=("K",))
+        act(c, "Cursor 数值框", v("toggle_cursor_boxes"), check=lambda w: w.cursor_boxes)
+        c.addSeparator()
+        act(c, "Cursor 属性 / 移动到…", v("cursor_properties"))
+        act(c, "重复上次相对移动", v("repeat_move", 1), "F4")
+        act(c, "反向重复", v("repeat_move", -1), "Shift+F4")
+        act(c, "转到 cursor…", v("go_to_cursor"))
+        act(c, "把 cursor 拉到视野内", v("bring_cursors"))
+        act(m, "转到 tag…", v("go_to_tag"), "Ctrl+Shift+G")
+        act(m, "下一个 tag", v("next_tag", +1), "G")
+        act(m, "上一个 tag", v("next_tag", -1), "Shift+G")
+
+        self.window_menu = mb.addMenu("窗口")
+        self.window_menu.aboutToShow.connect(self._fill_window_menu)
+
+        m = mb.addMenu("帮助")
+        act(m, "快捷键和鼠标操作", self.show_help, "H", needs_view=False)
+        act(m, f"关于 {APP_NAME}", self.show_about, needs_view=False, role=QtGui.QAction.AboutRole)
+
+        for menu in mb.findChildren(QtWidgets.QMenu):
+            menu.aboutToShow.connect(self._sync_checks)
+
+        # 不在菜单里的键：方向键移动 cursor / 翻 sweep，标签页切换
+        self._alias("Left", v("arrow", -1, "px"))
+        self._alias("Right", v("arrow", +1, "px"))
+        self._alias("Shift+Left", v("arrow", -1, "big"))
+        self._alias("Shift+Right", v("arrow", +1, "big"))
+        self._alias("Ctrl+Left", v("arrow", -1, "sample"))
+        self._alias("Ctrl+Right", v("arrow", +1, "sample"))
+        self._alias(QtGui.QKeySequence.NextChild, lambda: self._cycle_tab(+1))
+        self._alias(QtGui.QKeySequence.PreviousChild, lambda: self._cycle_tab(-1))
+        if sys.platform == "darwin":
+            self._alias("Meta+Tab", lambda: self._cycle_tab(+1))
+            self._alias("Meta+Shift+Tab", lambda: self._cycle_tab(-1))
+        for i in range(1, 10):
+            self._alias(f"Ctrl+{i}", lambda i=i: self.tabs.setCurrentIndex(min(i, self.tabs.count()) - 1))
+        self._sync_checks()
+
+    def _alias(self, key, fn):
+        s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
+        s.setContext(QtCore.Qt.WindowShortcut)
+        s.activated.connect(fn)
+
+    def _sync_checks(self):
+        w = self.view()
+        for a, get in self._check_actions:
+            try:
+                a.setChecked(bool(get(w)) if w is not None else False)
+            except Exception:
+                pass
+        for a in self._view_actions:
+            a.setEnabled(w is not None)
+        if w is not None:
+            w._update_hist_actions()
+
+    def _fill_window_menu(self):
+        m = self.window_menu
+        m.clear()
+        m.addAction("下一个窗口", lambda: self._cycle_tab(+1))
+        m.addAction("上一个窗口", lambda: self._cycle_tab(-1))
+        m.addSeparator()
+        for i in range(self.tabs.count()):
+            a = m.addAction(self.tabs.tabText(i), lambda i=i: self.tabs.setCurrentIndex(i))
+            a.setCheckable(True)
+            a.setChecked(i == self.tabs.currentIndex())
+
+    def toggle_panel(self):
+        self.show_panel = not self.show_panel
+        self.settings.setValue("show_panel", self.show_panel)
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).panel.setVisible(self.show_panel)
+        self._sync_checks()
+
+    def show_results(self, rows=None):
+        if self.results is None:
+            self.results = ResultsWindow(self)
+        if rows:
+            self.results.add_rows(rows)
+        self.results.show()
+        self.results.raise_()
+
+    def show_about(self):
+        QtWidgets.QMessageBox.about(
+            self, f"关于 {APP_NAME}",
+            f"<b>{APP_NAME} {__version__}</b><br>Mac 上的 ABF 查看器，操作习惯照着 Clampfit 做。<br>"
+            "<a href='https://github.com/SigmaPJ/abf-viewer'>github.com/SigmaPJ/abf-viewer</a>")
 
     def keyPressEvent(self, e):
         # Enter 切换只看当前 sweep ↔ 叠加全部（Clampfit 的 Toggle Sweep List）。
         # 不做成 QShortcut，免得抢走范围输入框里的回车
         w = self.view()
         if e.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and w is not None:
-            w.toggle("overlay")
+            w.toggle_sweep_list()
             return
         super().keyPressEvent(e)
 
@@ -1960,6 +3649,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.critical(self, "无法打开", f"{path}\n\n{ex}")
             return None
         view.status.connect(lambda msg, ms: self.statusBar().showMessage(msg, ms))
+        view.info.connect(lambda t, view=view: self.info_label.setText(t) if self.view() is view else None)
+        view.panel.setVisible(self.show_panel)
         self.settings.setValue("last_dir", os.path.dirname(os.path.abspath(path)))
         return view
 
@@ -2025,6 +3716,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.tabs.count() == 0:
             self.stack.setCurrentWidget(self.placeholder)
             self.setWindowTitle(APP_NAME)
+            self._sync_checks()
 
     def _cycle_tab(self, k):
         n = self.tabs.count()
@@ -2036,13 +3728,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if w is not None:
             self.setWindowTitle(f"{os.path.basename(w.data.path)} — {APP_NAME}")
             self.statusBar().clearMessage()
+            self.info_label.setText(w.info_text())
             self.setFocus()
+        else:
+            self.info_label.setText("")
+        self._sync_checks()
 
     def show_help(self):
-        box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle("快捷键")
-        box.setText(f"<pre style='font-size:12px'>{HELP_TEXT}</pre>")
-        box.exec()
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("快捷键和鼠标操作")
+        dlg.resize(760, 720)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        t = QtWidgets.QPlainTextEdit(HELP_TEXT)
+        t.setReadOnly(True)
+        f = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        f.setPointSize(12)
+        t.setFont(f)
+        lay.addWidget(t)
+        dlg.show()
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())
@@ -2106,6 +3809,20 @@ def main():
                     getattr(v, which)()
                 v.place_cursor(3)
                 ok = ok and bool(v.readout_text())
+                if v.data.sweep_count > 1 and not v.continuous:
+                    for _ in range(3):
+                        v.toggle_sweep_list()
+                    v.hide_sweep()
+                    v.show_all_sweeps()
+                    v.apply_distribute(True, "all", 10)
+                    v.act_average.setChecked(True)
+                    v.apply_distribute(False, "all", 0)
+                    v.act_average.setChecked(False)
+                v.cycle_signal(1)
+                v.select_cursor(1)
+                v.arrow(1, "sample")
+                v.clear_cursor_focus()
+                ok = ok and bool(v.compute_statistics(sweeps=0))
             print("SELFTEST OK" if ok else "SELFTEST FAILED", flush=True)
             app.exit(0 if ok else 1)
         QtCore.QTimer.singleShot(500, run)

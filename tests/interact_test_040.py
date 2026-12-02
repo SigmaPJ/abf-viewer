@@ -1,0 +1,272 @@
+# 0.4.0 新功能（在 interact_test.py 的命名空间里 exec）
+K = QtCore.Qt
+d = v.data
+L = K.LeftButton
+
+
+def key(k, mods=K.NoModifier):
+    QtTest.QTest.keyClick(w, k, mods)
+    QtTest.QTest.qWait(20)
+
+
+# --- sweep 列表写法
+check("parse sweep list", abfview.parse_sweep_list("3,10..13,15", 20) == [2, 9, 10, 11, 12, 14])
+check("parse sweep list dash", abfview.parse_sweep_list("1-3, 5", 6) == [0, 1, 2, 4])
+check("format sweep list", abfview.format_sweep_list([0, 1, 2, 4, 6, 7]) == "1..3,5,7..8")
+
+# --- 菜单栏
+titles = [a.text() for a in w.menuBar().actions()]
+check("menubar like Clampfit", titles == ["文件", "编辑", "视图", "分析", "工具", "窗口", "帮助"], f"{titles}")
+
+if d.sweep_count > 2:
+    if v.continuous:
+        v.toggle("cont")
+    v.fit_x()
+    v.overlay = False
+    v._sync_overlay_box()
+    v.sweep_sel[:] = True
+    v.set_sweep(0)
+    # Enter：一条 → 全部 → 一条（列表就是全部时跳过中间）
+    key(K.Key_Return)
+    check("Enter -> all sweeps", v.overlay and v.overlay_all and len(v.shown_sweeps()) == d.sweep_count)
+    key(K.Key_Return)
+    check("Enter -> active only", not v.overlay and v.shown_sweeps() == [v.sweep])
+    # 选择 sweep：1,3..（编号从 1 开始）
+    sel = np.zeros(d.sweep_count, bool)
+    sel[[0, 2]] = True
+    v.apply_sweep_selection(sel)
+    check("select sweeps shows list", v.shown_sweeps() == [0, 2], f"{v.shown_sweeps()}")
+    key(K.Key_Period)
+    check(". skips unselected sweep", v.sweep == 2, f"{v.sweep}")
+    key(K.Key_Return)
+    check("Enter list -> all", v.overlay_all and len(v.shown_sweeps()) == d.sweep_count)
+    key(K.Key_Return)
+    check("Enter all -> one", not v.overlay)
+    key(K.Key_Return)
+    check("Enter one -> list", v.overlay and not v.overlay_all and v.shown_sweeps() == [0, 2], f"{v.shown_sweeps()}")
+    # ⌫ 隐藏当前 sweep
+    v.set_sweep(0)
+    key(K.Key_Backspace)
+    check("Backspace hides active sweep", not v.sweep_sel[0] and v.sweep == 2, f"sel0={v.sweep_sel[0]} sweep={v.sweep}")
+    key(K.Key_Backspace)
+    check("cannot hide last sweep", v.sweep_sel.sum() == 1)
+    v.show_all_sweeps()
+    check("show all sweeps", v.sweep_sel.all() and v.overlay_all and v.overlay)
+    # 颜色：当前 sweep 红，其余黑
+    check("selected sweep red", v.curves[0].opts["pen"].color().name() == abfview.SEL_COLOR)
+    check("other sweeps black", v.ov_curves[0].opts["pen"].color().getRgb()[:3] == (0, 0, 0))
+
+    # 单击选 sweep：找一个和当前 sweep 明显不一样的点
+    ch = len(v.plots) - 1
+    v.set_active_channel(ch)
+    v.fit_y()
+    QtTest.QTest.qWait(100)
+    r = v.plots[ch].vb.sceneBoundingRect()
+    best = None
+    x0v, x1v = xr()
+    py = v.plots[ch].vb.viewPixelSize()[1]
+    for frac in np.linspace(0.05, 0.95, 37):
+        x = x0v + frac * (x1v - x0v)
+        i = int(round(x * d.fs))
+        vals = np.array([d.value(ch, d.sweep_starts[s] + min(i, d.sweep_lens[s] - 1)) for s in range(d.sweep_count)])
+        for s in range(1, d.sweep_count):
+            others = np.delete(vals, s)
+            gap = np.min(np.abs(others - vals[s])) / py
+            if best is None or gap > best[0]:
+                best = (gap, s, x, vals[s])
+    gap, s_t, x_t, y_t = best
+    if gap > 10:
+        pw_ch = v.plot_widgets[ch]
+        sp = v.plots[ch].vb.mapViewToScene(QtCore.QPointF(x_t, y_t))
+        click(pw_ch, vp_pos(pw_ch, sp))
+        check("click selects sweep", v.sweep == s_t, f"want {s_t} got {v.sweep} (gap {gap:.0f}px)")
+        # 点在空白处不改变
+        cur = v.sweep
+        click(pw_ch, vp_pos(pw_ch, QtCore.QPointF(sp.x(), r.top() + 3)))
+        check("click on empty space keeps sweep", v.sweep == cur)
+    else:
+        print("SKIP click-select (sweeps overlap)")
+
+    # 错开排列
+    y_ov0 = np.array(v.ov_curves[ch].getData()[1])
+    y_m0 = np.array(v.curves[ch].getData()[1])
+    v.apply_distribute(True, "active", 7.0)
+    v.fit_x()
+    v._redraw_curves()
+    y_ov1 = np.array(v.ov_curves[ch].getData()[1])
+    y_m1 = np.array(v.curves[ch].getData()[1])
+    check("distribute sets offset", v.dist.get(ch) == 7.0)
+    shown = v.shown_sweeps()
+    v.dist = {}
+    v._redraw_curves()
+    y_ov0 = np.array(v.ov_curves[ch].getData()[1])
+    y_m0 = np.array(v.curves[ch].getData()[1])
+    v.dist = {ch: 7.0}
+    v._redraw_curves()
+    diffs = set(np.round(np.unique((y_ov1 - y_ov0)[np.isfinite(y_ov1)]), 3))
+    want = {-7.0 * k for k, s in enumerate(shown) if s != v.sweep}
+    check("distribute offsets other sweeps", diffs == want, f"{diffs} vs {want}")
+    check("distribute offsets active sweep", np.allclose(y_m1 - y_m0, -7.0 * shown.index(v.sweep)))
+    v.apply_distribute(False, "active", 0)
+    check("distribute off", not v.dist)
+
+    # 平均
+    v.act_average.setChecked(True)
+    avg = v.average_trace(ch)
+    n = int(min(d.sweep_lens))
+    ref = np.mean([d.scaled(ch, int(d.sweep_starts[s]), int(d.sweep_starts[s]) + n) for s in v.shown_sweeps()], axis=0)
+    check("average trace correct", np.allclose(avg, ref, atol=1e-3 * (np.ptp(ref) + 1)))
+    check("average curve drawn", len(v.avg_curves[ch].getData()[0]) > 10)
+    v.act_average.setChecked(False)
+    check("average curve cleared", v.avg_curves[ch].getData()[0] is None or len(v.avg_curves[ch].getData()[0]) == 0)
+
+    # 统计：和直接算的对得上
+    v.overlay = False
+    v._sync_overlay_box()
+    v._content_changed()
+    v.fit_x()
+    lo_x, hi_x = xr()
+    v._set_cursor(1, lo_x + 0.2 * (hi_x - lo_x))
+    v._set_cursor(2, lo_x + 0.6 * (hi_x - lo_x))
+    rows = v.compute_statistics(region=0, base=0, pol="pos", all_ch=False, sweeps=0)
+    i0 = int(d.sweep_starts[v.sweep]) + int(round(v.cursor_pos[1] * d.fs))
+    i1 = int(d.sweep_starts[v.sweep]) + int(round(v.cursor_pos[2] * d.fs)) + 1
+    seg = d.scaled(ch, i0, i1).astype(np.float64)
+    col = {c: i for i, c in enumerate(abfview.STAT_COLUMNS)}
+    check("stats rows", len(rows) == 1)
+    check("stats peak", np.isclose(rows[0][col["峰值"]], seg.max(), rtol=1e-6), f"{rows[0][col['峰值']]} vs {seg.max()}")
+    check("stats mean", np.isclose(rows[0][col["平均"]], seg.mean(), rtol=1e-6))
+    check("stats min", np.isclose(rows[0][col["最小值"]], seg.min(), rtol=1e-6))
+    rows = v.compute_statistics(region=0, base=0, pol="pos", all_ch=True, sweeps=2)
+    check("stats all sweeps x channels", len(rows) == d.sweep_count * len(v.plots), f"{len(rows)}")
+    w.show_results(rows)
+    check("results window filled", w.results.table.rowCount() == len(rows))
+    w.results.close()
+    w.activateWindow()
+    QtTest.QTest.qWaitForWindowActive(w)
+    QtTest.QTest.qWait(50)
+
+# 合成数据检查统计公式
+fs = 10000.0
+t = np.arange(2000) / fs
+y = 5 + 10 * np.exp(-((t - 0.1) / 0.01) ** 2)
+r = abfview.segment_stats(y, fs, 0.0, base=5.0)
+check("segment_stats peak", np.isclose(r["peak"], 10, rtol=1e-3) and np.isclose(r["peak_t"], 0.1, atol=1e-4))
+hw_exp = 2 * 0.01 * np.sqrt(np.log(2)) * 1e3
+check("segment_stats half width", abs(r["hw"] - hw_exp) < 0.2, f"{r['hw']} vs {hw_exp}")
+rise_exp = 0.01 * (np.sqrt(np.log(10)) - np.sqrt(np.log(1 / 0.9))) * 1e3
+check("segment_stats rise 10-90", abs(r["rise"] - rise_exp) < 0.2, f"{r['rise']} vs {rise_exp}")
+check("segment_stats area", abs(r["area"] - 10 * 0.01 * np.sqrt(np.pi) * 1e3) < 0.5, f"{r['area']}")
+
+# --- 当前通道
+if len(v.plots) > 1:
+    v.set_active_channel(0)
+    key(K.Key_PageDown, K.ShiftModifier)
+    check("Shift+PgDn next signal", v.active_ch == 1, f"{v.active_ch}")
+    key(K.Key_PageUp, K.ShiftModifier)
+    check("Shift+PgUp prev signal", v.active_ch == 0)
+    check("active signal bar dark", v.plots[0].getAxis("left")._bar == abfview.BAR_COLORS[1])
+    pw1 = v.plot_widgets[1]
+    click(pw1, vp_pos(pw1, v.plots[1].vb.sceneBoundingRect().center()))
+    check("click plot activates channel", v.active_ch == 1)
+    y0v, y1v = v.plots[1].vb.viewRange()[1]
+    y00 = v.plots[0].vb.viewRange()[1]
+    key(K.Key_Up, K.ShiftModifier)
+    check("Shift+Up zooms active channel only", np.isclose(np.diff(v.plots[1].vb.viewRange()[1])[0], (y1v - y0v) / 2)
+          and np.allclose(v.plots[0].vb.viewRange()[1], y00))
+
+# --- cursor：数字键选中、方向键移动
+v.fit_x()
+QtTest.QTest.qWait(100)
+x0v, x1v = xr()
+v._set_cursor(2, x0v + 0.5 * (x1v - x0v))
+v._refresh_cursor_visibility()
+key(K.Key_2)
+check("2 selects cursor 2", v.active_cursor == 2)
+check("selected cursor number red", v.cursor_bar_lines[2].label.color.name() == abfview.SEL_COLOR)
+px = v.plots[0].vb.viewPixelSize()[0]
+c0 = v.cursor_pos[2]
+key(K.Key_Right)
+check("Right moves cursor 1 px", np.isclose(v.cursor_pos[2] - c0, px, rtol=1e-3), f"{v.cursor_pos[2] - c0} vs {px}")
+c0 = v.cursor_pos[2]
+key(K.Key_Left, K.ShiftModifier)
+check("Shift+Left moves 20 px", np.isclose(c0 - v.cursor_pos[2], 20 * px, rtol=1e-3))
+c0 = v.cursor_pos[2]
+key(K.Key_Right, K.ControlModifier)
+check("Ctrl/⌘+Right moves one sample", np.isclose(v.cursor_pos[2], (round(c0 * d.fs) + 1) / d.fs))
+key(K.Key_Escape)
+check("Esc clears cursor focus", v.active_cursor is None)
+if d.sweep_count > 1 and not v.continuous:
+    s0_ = v.sweep
+    v.set_sweep(0)
+    key(K.Key_Right)
+    check("Right without cursor focus = next sweep", v.sweep == 1 and np.isclose(v.cursor_pos[2], (round(c0 * d.fs) + 1) / d.fs))
+
+# cursor 条：拖三角手柄
+bw, bb = v.bar_widget, v.bar_box
+v._set_cursor(1, x0v + 0.3 * (x1v - x0v))
+v._refresh_cursor_visibility()
+QtTest.QTest.qWait(60)
+br = bb.sceneBoundingRect()
+hx = bb.mapViewToScene(QtCore.QPointF(v.cursor_pos[1], 0.5)).x()
+drag(bw, vp_pos(bw, QtCore.QPointF(hx, br.center().y())), vp_pos(bw, QtCore.QPointF(hx + 80, br.center().y())))
+moved = v.cursor_pos[1] - (x0v + 0.3 * (x1v - x0v))
+check("drag cursor-bar handle moves cursor", np.isclose(moved, 80 * px, rtol=0.1), f"{moved} vs {80 * px}")
+check("dragged cursor gets focus", v.active_cursor == 1)
+check("other plots follow", np.isclose(v.cursor_lines[1][-1].value(), v.cursor_pos[1]))
+
+# 单击 cursor 竖线 = 选中
+v._set_active_cursor(None)
+lx = v.plots[-1].vb.mapViewToScene(QtCore.QPointF(v.cursor_pos[2], 0)).x()
+click(pw, vp_pos(pw, QtCore.QPointF(lx, vrect().center().y())))
+check("click on cursor line focuses it", v.active_cursor == 2, f"{v.active_cursor}")
+
+# Move To / F4
+v._do_move(1, "time", False, x0v + 0.1 * (x1v - x0v), True)
+check("move cursor to time", np.isclose(v.cursor_pos[1], x0v + 0.1 * (x1v - x0v)))
+v._last_move = (1, "sample", 10.0, True)
+c0 = v.cursor_pos[1]
+key(K.Key_F4)
+check("F4 repeats relative move", np.isclose(v.cursor_pos[1], (round(c0 * d.fs) + 10) / d.fs))
+key(K.Key_F4, K.ShiftModifier)
+check("Shift+F4 reverses", np.isclose(v.cursor_pos[1], (round(c0 * d.fs)) / d.fs))
+
+# 转到 cursor：X 宽度不变
+v.zoom_x(0.25)
+v.plots[0].setXRange(x1v - 0.25 * (x1v - x0v), x1v, padding=0)
+wdt = np.diff(xr())[0]
+v.show_cursors([1])
+check("go to cursor keeps scale & centers", np.isclose(np.diff(xr())[0], wdt) and np.isclose(np.mean(xr()), v.cursor_pos[1]))
+
+# 数值框
+v.set_cursor_boxes(True)
+lbl = v.cursor_boxes_items[1][0][1]
+check("cursor text box shows value", lbl.isVisible() and "#" in lbl.textItem.toPlainText(), lbl.textItem.toPlainText())
+v.set_cursor_boxes(False)
+check("cursor text box hidden", not lbl.isVisible())
+
+# 对话框能打开（被替换成不阻塞）
+n0 = len(opened)
+for fn in (v.go_to_cursor, v.cursor_properties, v.statistics):
+    fn()
+if d.sweep_count > 1 and not v.continuous:
+    v.select_sweeps()
+    v.distribute_dialog()
+if len(v.abf.tagComments):
+    v.go_to_tag()
+check("dialogs open", len(opened) > n0, f"{opened[n0:]}")
+dlg = abfview.SweepSelectDialog(max(d.sweep_count, 6), np.ones(max(d.sweep_count, 6), bool))
+dlg._from_text("2,4..5")
+check("sweep dialog parses range", list(np.flatnonzero(dlg.selection())) == [1, 3, 4])
+
+# 右键 cursor 条 = cursor 菜单
+br = bb.sceneBoundingRect()
+pt = QtCore.QPoint(*map(int, vp_pos(bw, QtCore.QPointF(br.left() + 5, br.center().y()))))
+send(bw, QtCore.QEvent.MouseButtonPress, pt, K.RightButton, K.RightButton)
+send(bw, QtCore.QEvent.MouseButtonRelease, pt, K.NoButton, K.RightButton)
+QtTest.QTest.qWait(30)
+check("right-click cursor bar menu", menus and any("Go to Cursor" in t for t in menus[-1]), f"{menus[-1] if menus else None}")
+
+# 复制图像
+v.copy_image()
+check("copy image", not QtWidgets.QApplication.clipboard().pixmap().isNull())

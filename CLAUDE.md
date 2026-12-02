@@ -17,7 +17,15 @@
 - `FileView`：一个标签页 = 一个文件。左侧 `QSplitter` 竖排每个通道一个 `PlotWidget`（x 轴联动），可选命令波形面板；右侧面板（信息、sweep、通道、范围输入、cursor 读数、tag 列表）。
   曲线用 `PlotCurveItem`，`_redraw_curves()` 在 x 范围变化/尺寸变化时按可见区间重新取 envelope（QTimer 合并）。
   叠加模式把所有 sweep 拼成一条带 NaN 的曲线（`connect="finite"`）。4 根 cursor（1-2、3-4 两对），读数用 memmap 直接算。
-- `MainWindow`：`QTabWidget` 标签页、窗口级快捷键（转发到当前 FileView）、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
+- sweep 显示模型（0.4.0）：`overlay`（叠加开关）+ `overlay_all`（叠加时显示全部还是只显示 `sweep_sel`）+ `sweep_sel`（Select Sweeps / ⌫ 隐藏）。
+  `shown_sweeps()` 给出正在画的 sweep，`_nav_sweeps()` 给出 , . 能走到的；列表模式下当前 sweep 必须在列表里（`_ensure_active_listed`）。
+  `dist` = Distribute Traces 每个通道的间距（只影响显示）；`active_ch` = 当前通道（信号栏深灰，键盘 Y 缩放 / 平移、缩略图、统计默认用它）。
+- Cursor（0.4.0）：每根 cursor 有一组 InfiniteLine（cursor 条里带三角 marker 的一根 + 每个绘图区一根，绘图区里的带 InfLineLabel 做数值框）。
+  `active_cursor` = 有焦点的 cursor（方向键移动），Esc / 单击绘图区取消。`CursorDialog` = Move To，`_last_move` 给 F4。
+- 分析：`segment_stats()` 是纯函数（方便测）；`compute_statistics()` 生成结果行，`ResultsWindow` 显示；`average_trace()` 缓存平均。
+- `MainWindow`：菜单栏（文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，快捷键挂在 QAction 上，别名键用 `_alias` 的 QShortcut——
+  同一个键不能既是菜单快捷键又是 QShortcut，否则两边都不触发）、`QTabWidget` 标签页、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
+  Enter 不做成快捷键（会抢走输入框的回车），在 `keyPressEvent` 里处理。右侧信息面板默认隐藏（P），状态存 QSettings。
 - `App`：处理 macOS `QFileOpenEvent`（Finder 双击 .abf → 新标签页）。
 - `--selftest file...`：打开文件、切换各种模式、打印 `SELFTEST OK` 后退出（CI 用）。
 
@@ -48,7 +56,14 @@
 坐标轴拖选缩放、⌘+拖动区域缩放、▲▼◀▶ 轴按钮、工具栏（上一视图 / 满量程 / X 全程 / Y 自动 / 全局适配 / ×2 / cursor 之间 / Y 跟随 / 框选 / 缩略图）、
 缩放历史、底部缩略图拉条、Clampfit 快捷键（, . Enter 0 F8 PgUp/PgDn）、Y 自动按 Clampfit 的 90% 占满。
 
+## 已完成（0.4.0，2026-12-03）
+
+Clampfit 式菜单栏和图标工具栏（图标是 `_icon_painter` 用 QPainter 自己画的）、cursor 条、信号栏、红 / 黑配色、单击选 sweep、
+Toggle Sweep List、Hide Sweep、Select Sweeps、Distribute Traces、拼接分隔线、当前通道、cursor 焦点 + 方向键、数值框、Cursor 属性 / F4、
+Go to Cursor、Go to Tag、窗口属性、统计 + 结果窗口、平均 sweep、复制图像。
+
 ## 可以继续做
 
-- Clampfit 的“当前通道”（active signal，⇧PgUp/PgDn 切换）概念；PgUp/PgDn 目前平移所有通道。
-- 在绘图区单击选中某条 sweep（叠加模式下）。
+- 真正的 Continuous 显示（episodic 文件按真实时间、sweep 之间留空），现在的“拼接”是 Concatenated。
+- Analyze 菜单的其余部分：Adjust Baseline、Filter、Subtract Control、Quick I-V、Fit、Event Detection、Histogram、Power Spectrum。
+- 交互测试在 scratchpad 的 `interact_test.py` + `interact_test_040.py`（用 QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速）。
