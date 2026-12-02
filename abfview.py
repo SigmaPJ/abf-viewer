@@ -1904,7 +1904,8 @@ class FileView(QtWidgets.QWidget):
         st = state or {}
         self.sweep = 0
         self.continuous = data.sweep_count <= 1 or (st.get("continuous", False) and data.sweep_count > 1)
-        self.overlay = st.get("overlay", False) and data.sweep_count > 1
+        # 同 Clampfit：episodic 文件一打开就叠加显示全部 sweep（当前 sweep 红、其余黑）
+        self.overlay = st.get("overlay", True) and data.sweep_count > 1
         self.show_cmd = st.get("show_cmd", False)
         self.cursors_on = st.get("cursors_on", True)
         self.rect_mode = st.get("rect_mode", False)

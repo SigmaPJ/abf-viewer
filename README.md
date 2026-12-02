@@ -14,7 +14,7 @@
   在 Finder 里双击 `.abf` 会在已打开的窗口里打开
 - **界面照着 Clampfit 的分析窗口做**：菜单栏 文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，图标工具栏，
   顶部灰色 cursor 条（三角手柄 + 编号），左侧信号栏（当前通道深灰），当前 sweep 红色、其余黑色
-- **照搬 Clampfit 的 sweep 操作**：单击曲线选中 sweep，Enter 在“只看当前 / 选中的 / 全部”之间切换，⌫ 隐藏 sweep，
+- **照搬 Clampfit 的 sweep 操作**：episodic 文件打开就叠加显示全部 sweep；单击曲线选中 sweep，Enter 在“只看当前 / 选中的 / 全部”之间切换，⌫ 隐藏 sweep，
   选择 sweep（`3,10..13,15`），错开排列（Distribute Traces），拼接显示带分隔线，⇧PgUp/PgDn 切换当前通道
 - **照搬 Clampfit 的 cursor 操作**：数字键选中 cursor，←→ / ⇧←→ / ⌘←→ 按像素 / 20 像素 / 样点移动，cursor 数值框，
   Cursor 属性（按时间 / 样点号 / tag 移动，F4 重复），转到 cursor / 转到 tag

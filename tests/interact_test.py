@@ -240,7 +240,10 @@ if d.sweep_count > 1 and not v.continuous:
     v.zoom_y(4.0)
     v.set_sweep(d.sweep_count - 1)
     QtTest.QTest.qWait(50)
-    y = v.disp[len(v.plots) - 1][1]
+    _c = len(v.plots) - 1
+    y = np.concatenate([np.asarray(v.disp[_c][1], dtype=float)] +
+                       ([np.asarray(v.disp_overlay[_c], dtype=float)] if _c in v.disp_overlay else []))
+    y = y[np.isfinite(y)]  # 叠加显示时按所有显示中的 sweep 适配
     lo, hi = yr()
     check("y follow fits after sweep change", lo <= float(np.min(y)) and hi >= float(np.max(y)) and (hi - lo) < 1.5 * (float(np.max(y)) - float(np.min(y))) + 1e-6,
           f"{(lo, hi)} vs data {(float(np.min(y)), float(np.max(y)))}")
