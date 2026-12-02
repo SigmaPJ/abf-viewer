@@ -39,7 +39,7 @@ class _Menu(QtWidgets.QMenu):
 
 QtWidgets.QDialog, QtWidgets.QMenu = _Dlg, _Menu
 for _cls in (abfview.SweepSelectDialog, abfview.DistributeDialog, abfview.CursorDialog, abfview.ListPickDialog,
-             abfview.StatsDialog):
+             abfview.StatsDialog, abfview.QuickIVDialog):
     _cls.exec = lambda self, *a: (opened.append(self.windowTitle()), 0)[1]
 
 

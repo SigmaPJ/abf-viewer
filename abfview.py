@@ -1295,6 +1295,98 @@ class ResultsWindow(QtWidgets.QWidget):
                 f.write(self._text(range(self.table.rowCount()), sep=",").replace("—", ""))
 
 
+class QuickIVDialog(QtWidgets.QDialog):
+    """Clampfit 的 Quick Graph ▸ I-V：每条 sweep 一个点，Y = 信号在 cursor 之间的峰值 / 平均…，
+    X = 命令波形在 cursor 之间的平均（或 sweep 编号）。"""
+
+    Y_KINDS = (("峰值（绝对值最大）", "abs"), ("正向峰", "pos"), ("负向峰", "neg"), ("平均", "mean"),
+               ("最大值", "max"), ("最小值", "min"))
+
+    def __init__(self, view, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Quick I-V (Quick Graph)")
+        form = QtWidgets.QFormLayout(self)
+        self.chan = QtWidgets.QComboBox()
+        self.chan.addItems([view._axis_text(ch) for ch in range(view.data.nch)])
+        self.chan.setCurrentIndex(view.active_ch)
+        form.addRow("Y 信号", self.chan)
+        self.ykind = QtWidgets.QComboBox()
+        self.ykind.addItems([t for t, _ in self.Y_KINDS])
+        form.addRow("Y 取值", self.ykind)
+        self.yreg = QtWidgets.QComboBox()
+        self.yreg.addItems(["Cursor 1–2", "Cursor 3–4"])
+        form.addRow("Y 区间", self.yreg)
+        self.base = QtWidgets.QComboBox()
+        self.base.addItems(["不减基线", "减 Cursor 3–4 平均", "减 Cursor 1–2 平均"])
+        form.addRow("基线", self.base)
+        self.xkind = QtWidgets.QComboBox()
+        units = view.abf.dacUnits or [""]
+        self.xkind.addItems([f"命令波形 DAC {i}（{units[i] if i < len(units) else ''}）在 X 区间的平均"
+                             for i in range(view.data.nch)] + ["Sweep 编号"])
+        form.addRow("X 取值", self.xkind)
+        self.xreg = QtWidgets.QComboBox()
+        self.xreg.addItems(["Cursor 1–2", "Cursor 3–4"])
+        form.addRow("X 区间", self.xreg)
+        self.sweeps = QtWidgets.QComboBox()
+        self.sweeps.addItems([f"显示中的 sweep（{len(view.shown_sweeps())} 条）", f"全部 sweep（{view.data.sweep_count} 条）"])
+        form.addRow("Sweep", self.sweeps)
+        _button_box(self, form)
+
+    def options(self):
+        return dict(ch=self.chan.currentIndex(), ykind=self.Y_KINDS[self.ykind.currentIndex()][1],
+                    yreg=self.yreg.currentIndex(), base=self.base.currentIndex(),
+                    xdac=None if self.xkind.currentIndex() == self.xkind.count() - 1 else self.xkind.currentIndex(),
+                    xreg=self.xreg.currentIndex(), all_sweeps=self.sweeps.currentIndex() == 1)
+
+
+class GraphWindow(QtWidgets.QWidget):
+    """简单的图表窗口（Clampfit 的 Graph 窗口）：点 + 连线，可以复制数据 / 存 CSV / 导出图片。"""
+
+    def __init__(self, title, xlabel, ylabel, x, y, labels, parent=None):
+        super().__init__(parent, QtCore.Qt.Window)
+        self.setWindowTitle(title)
+        self.resize(640, 520)
+        self.data = (xlabel, ylabel, list(x), list(y), list(labels))
+        lay = QtWidgets.QVBoxLayout(self)
+        w = self.plot = pg.PlotWidget()
+        w.setBackground("w")
+        p = w.getPlotItem()
+        p.showGrid(x=True, y=True, alpha=0.2)
+        p.setLabel("bottom", xlabel)
+        p.setLabel("left", ylabel)
+        p.addLine(x=0, pen=pg.mkPen("#999999"))
+        p.addLine(y=0, pen=pg.mkPen("#999999"))
+        p.plot(x, y, pen=pg.mkPen("#000000", width=1.5), symbol="s", symbolSize=7,
+               symbolBrush=SEL_COLOR, symbolPen=pg.mkPen("#000000"))
+        lay.addWidget(w)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in (("复制数据", self.copy), ("存成 CSV…", self.save_csv), ("导出图片…", self.export)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda *_, fn=fn: fn())
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+    def _text(self, sep="\t"):
+        xl, yl, x, y, lab = self.data
+        return "\n".join([sep.join(["Sweep", xl, yl])] + [sep.join([str(a), f"{b:.6g}", f"{c:.6g}"])
+                                                          for a, b, c in zip(lab, x, y)])
+
+    def copy(self):
+        QtWidgets.QApplication.clipboard().setText(self._text())
+
+    def save_csv(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "存成 CSV", "iv.csv", "CSV (*.csv)")
+        if path:
+            with open(path, "w", encoding="utf-8-sig") as f:
+                f.write(self._text(","))
+
+    def export(self):
+        scene = self.plot.scene()
+        scene.contextMenuItem = self.plot.getPlotItem().vb
+        scene.showExportDialog()
+
+
 # ============================================================ 单个文件视图
 def view_step(fn):
     """键盘 / 按钮 / 坐标轴框选这类一次性的视图变化：每次单独算一步缩放历史。"""
@@ -3083,6 +3175,66 @@ class FileView(QtWidgets.QWidget):
                              r["max"], r["min"]])
         return rows
 
+    def quick_iv(self):
+        if self.continuous or self.data.sweep_count < 2:
+            self.status.emit("Quick I-V 需要多条 sweep，并且在 sweep 显示模式下（T 切换）", 3000)
+            return
+        dlg = QuickIVDialog(self, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        res = self.compute_iv(**dlg.options())
+        if res is None:
+            return
+        win = GraphWindow(*res, parent=self.window())
+        win.show()
+        self._graphs = [g for g in getattr(self, "_graphs", []) if g.isVisible()] + [win]
+
+    def compute_iv(self, ch=0, ykind="abs", yreg=0, base=0, xdac=0, xreg=0, all_sweeps=False):
+        d, cp = self.data, self.cursor_pos
+        pairs = {0: (1, 2), 1: (3, 4)}
+
+        def span(r):
+            a, b = pairs[r]
+            if cp.get(a) is None or cp.get(b) is None:
+                return None
+            return sorted((cp[a], cp[b]))
+
+        yr, xr = span(yreg), span(xreg)
+        br = span(1) if base == 1 else span(0) if base == 2 else None
+        if yr is None or (xdac is not None and xr is None) or (base and br is None):
+            self.status.emit("需要的那对 cursor 还没放好", 2500)
+            return None
+        sweeps = range(d.sweep_count) if all_sweeps else self.shown_sweeps()
+        xs, ys, labs = [], [], []
+        for s in sweeps:
+            s0, n = int(d.sweep_starts[s]), int(d.sweep_lens[s])
+
+            def idx(t):
+                return int(np.clip(round(t * d.fs), 0, n - 1))
+            seg = d.scaled(ch, s0 + idx(yr[0]), s0 + idx(yr[1]) + 1).astype(np.float64)
+            b = float(d.scaled(ch, s0 + idx(br[0]), s0 + idx(br[1]) + 1).mean()) if br else 0.0
+            seg = seg - b
+            if ykind in ("pos", "neg", "abs"):
+                yv = segment_stats(seg, d.fs, 0.0, 0.0, ykind)["peak"]
+            else:
+                yv = {"mean": seg.mean, "max": seg.max, "min": seg.min}[ykind]()
+            if xdac is None:
+                xv = s + 1
+            else:
+                c = d.cmd(xdac, s)
+                if c is None:
+                    self.status.emit("这个文件读不到命令波形", 2500)
+                    return None
+                xv = float(np.mean(c[idx(xr[0]):idx(xr[1]) + 1]))
+            xs.append(float(xv))
+            ys.append(float(yv))
+            labs.append(s + 1)
+        units = self.abf.dacUnits or [""]
+        xl = "Sweep" if xdac is None else f"Cmd DAC {xdac} ({units[xdac] if xdac < len(units) else ''})"
+        yl = f"{self.names[ch]} ({self.abf.adcUnits[ch]})"
+        title = f"I-V — {os.path.basename(d.path)}"
+        return title, xl, yl, xs, ys, labs
+
     def _set_average(self, on):
         self.show_average = on
         self._redraw_curves()
@@ -3513,6 +3665,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = mb.addMenu("分析")
         act(m, "统计 (Statistics)…", v("statistics"), "Ctrl+Shift+T")
+        act(m, "Quick I-V (Quick Graph)…", v("quick_iv"), "Ctrl+Shift+I")
         act(m, "平均叠加的 sweep (Average Traces)", v("toggle_average"), check=lambda w: w.show_average)
         act(m, "存平均为 CSV…", v("save_average"))
         m.addSeparator()

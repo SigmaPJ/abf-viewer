@@ -270,3 +270,26 @@ check("right-click cursor bar menu", menus and any("Go to Cursor" in t for t in 
 # 复制图像
 v.copy_image()
 check("copy image", not QtWidgets.QApplication.clipboard().pixmap().isNull())
+
+# Quick I-V
+if d.sweep_count > 1:
+    if v.continuous:
+        v.toggle("cont")
+    v.fit_x()
+    x0v, x1v = xr()
+    v._set_cursor(1, x0v + 0.3 * (x1v - x0v))
+    v._set_cursor(2, x0v + 0.5 * (x1v - x0v))
+    res = v.compute_iv(ch=0, ykind="mean", yreg=0, xdac=0, xreg=0, all_sweeps=True)
+    check("quick IV computed", res is not None and len(res[3]) == d.sweep_count, f"{None if res is None else res[1:3]}")
+    if res is not None:
+        s_ = 1
+        i0 = int(round(v.cursor_pos[1] * d.fs)); i1 = int(round(v.cursor_pos[2] * d.fs))
+        ref = d.scaled(0, int(d.sweep_starts[s_]) + i0, int(d.sweep_starts[s_]) + i1 + 1).mean()
+        check("quick IV y = mean", np.isclose(res[4][s_], ref, rtol=1e-5), f"{res[4][s_]} vs {ref}")
+        c = d.cmd(0, s_)
+        check("quick IV x = cmd mean", c is None or np.isclose(res[3][s_], np.mean(c[i0:i1 + 1])))
+        g = abfview.GraphWindow(*res)
+        g.copy()
+        check("graph window copy", QtWidgets.QApplication.clipboard().text().startswith("Sweep"))
+    v.quick_iv()
+    check("quick IV dialog opens", opened and "Quick" in opened[-1], f"{opened[-1:]}")
