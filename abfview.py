@@ -103,7 +103,8 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
   ⌘⇧T            统计（cursor 之间的峰值、面积、上升时间、半高宽、斜率…），结果进结果窗口
   ⌘⇧F            拟合（单指数 / 双指数 / 直线，蓝色曲线），⌘⇧I  Quick I-V
   ⌘⇧E            阈值检测（事件 / 动作电位计数，蓝色三角标峰），分析 ▸ 全点直方图、功率谱
-  分析 ▸ …→ 新窗口   平均、基线校正、滤波、减对照（原文件不动）；文件 ▸ 导出 ATF / 存成 ABF（⌘S）
+  分析 ▸ …→ 新窗口   平均、基线校正、滤波、减对照、通道 / 文件运算 A − B（原文件不动）
+  文件 ▸ 导出 ATF / 存成 ABF（⌘S）
   分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
 Tag
@@ -439,12 +440,16 @@ class DerivedData(AbfData):
                     "sweepLengthSec", "abfDateTimeString", "abfVersionString", "protocol", "nOperationMode",
                     "_tagSection")
 
-    def __init__(self, src, raw, lens, label, cmd_map=None, keep_tags=True):
+    def __init__(self, src, raw, lens, label, cmd_map=None, keep_tags=True, chans=None, names=None):
+        """chans：结果只含原文件的这些通道（默认全部）；names：结果各通道的名字（默认沿用原名）。"""
         self.source = src
         self.label = label
         self.path = f"{src.path} [{label}]"
         a = self.abf = types.SimpleNamespace(**{k: getattr(src.abf, k, None) for k in self.HEADER_ATTRS})
-        self.fs, self.nch = src.fs, src.nch
+        self._chans = list(chans) if chans is not None else list(range(src.nch))
+        a.adcNames = list(names) if names is not None else [src.abf.adcNames[c] for c in self._chans]
+        a.adcUnits = [src.abf.adcUnits[c] for c in self._chans]
+        self.fs, self.nch = src.fs, len(self._chans)
         self.raw = np.ascontiguousarray(raw, dtype=np.float32)
         self.npts = len(self.raw)
         self.gain, self.offset = np.ones(self.nch), np.zeros(self.nch)
@@ -468,7 +473,7 @@ class DerivedData(AbfData):
 
     def cmd(self, ch, sweep):
         s = self._cmd_map.get(sweep)
-        return None if s is None else self.source.cmd(ch, s)
+        return None if s is None or ch >= len(self._chans) else self.source.cmd(self._chans[ch], s)
 
     def sweep_array(self, ch, s):
         s0 = int(self.sweep_starts[s])
@@ -3786,10 +3791,10 @@ class FileView(QtWidgets.QWidget):
         return title, xl, yl, xs, ys, labs
 
     # ------------------------------------------------------------ 生成新窗口的分析（原数据不动）
-    def _open_derived(self, raw, lens, label, cmd_map=None, keep_tags=True):
+    def _open_derived(self, raw, lens, label, cmd_map=None, keep_tags=True, chans=None, names=None):
         # tag 的 sweep 编号是按原文件算的，只取了部分 sweep 时就不带 tag 了
         keep_tags = keep_tags and len(lens) == self.data.sweep_count
-        data = DerivedData(self.data, raw, lens, label, cmd_map=cmd_map, keep_tags=keep_tags)
+        data = DerivedData(self.data, raw, lens, label, cmd_map=cmd_map, keep_tags=keep_tags, chans=chans, names=names)
         win = self.window()
         if hasattr(win, "open_data"):
             win.open_data(data)
@@ -3949,6 +3954,67 @@ class FileView(QtWidgets.QWidget):
             out[i * n:(i + 1) * n] = d.raw[s0:s0 + n].astype(np.float64) * d.gain + d.offset - ref
         label = f"减对照 sweep {format_sweep_list(ctrl)}"
         return self._open_derived(out, [n] * len(ss), label, cmd_map=dict(enumerate(ss)))
+
+    ARITH_OPS = ("A − B", "A + B", "(A + B) / 2")
+
+    def _open_views(self):
+        win = self.window()
+        tabs = getattr(win, "tabs", None)
+        if tabs is None:
+            return [self]
+        return [tabs.widget(i) for i in range(tabs.count())]
+
+    def arithmetic_dialog(self):
+        """Clampfit 的 Arithmetic（常用的一种）：A、B 可以是同一个文件的两个通道，也可以是两个打开的文件。"""
+        views = self._open_views()
+        a_ch = _combo([self._axis_text(ch) for ch in range(self.data.nch)], self.active_ch)
+        b_file = _combo([os.path.basename(v.data.path) for v in views], views.index(self) if self in views else 0)
+        b_ch = QtWidgets.QComboBox()
+
+        def fill_b(i):
+            b_ch.clear()
+            vb = views[i]
+            b_ch.addItems([vb._axis_text(ch) for ch in range(vb.data.nch)])
+            if vb is self and self.data.nch > 1:
+                b_ch.setCurrentIndex(1 if self.active_ch == 0 else 0)
+        b_file.currentIndexChanged.connect(fill_b)
+        fill_b(b_file.currentIndex())
+        dlg = FormDialog("通道 / 文件运算 (Arithmetic)", [
+            ("a", "A（本文件的通道）", a_ch),
+            ("op", "运算", _combo(list(self.ARITH_OPS))),
+            ("bf", "B 的文件", b_file),
+            ("b", "B 的通道", b_ch),
+        ], "逐条 sweep、逐个样点计算（sweep 数和长度不一样时按短的截齐），采样率必须相同。"
+           "例如胞内 − 胞外（Vi − Ve）。结果在新窗口里。", self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        o = dlg.values()
+        return self.compute_arithmetic(o["a"], views[o["bf"]], o["b"], o["op"])
+
+    def compute_arithmetic(self, ch_a, other, ch_b, op=0):
+        da, db = self.data, other.data
+        if abs(da.fs - db.fs) > 1e-6 * da.fs:
+            QtWidgets.QMessageBox.information(self, APP_NAME, f"采样率不一样（{da.fs:g} Hz 和 {db.fs:g} Hz），没法逐点运算。")
+            return None
+        n_sw = min(da.sweep_count, db.sweep_count)
+        lens = np.minimum(da.sweep_lens[:n_sw], db.sweep_lens[:n_sw])
+        if self._too_big(int(lens.sum())):
+            return None
+        out = np.empty((int(lens.sum()), 1), dtype=np.float32)
+        pos = 0
+        for s in range(n_sw):
+            n = int(lens[s])
+            ya = da.scaled(ch_a, int(da.sweep_starts[s]), int(da.sweep_starts[s]) + n).astype(np.float64)
+            yb = db.scaled(ch_b, int(db.sweep_starts[s]), int(db.sweep_starts[s]) + n).astype(np.float64)
+            out[pos:pos + n, 0] = ya - yb if op == 0 else ya + yb if op == 1 else (ya + yb) / 2
+            pos += n
+        na, nb = self.names[ch_a], other.names[ch_b]
+        if other is not self:
+            nb = f"{os.path.splitext(os.path.basename(db.path))[0]}:{nb}"
+        name = {0: f"{na} − {nb}", 1: f"{na} + {nb}", 2: f"({na} + {nb})/2"}[op]
+        if self.abf.adcUnits[ch_a] != other.abf.adcUnits[ch_b]:
+            self.status.emit(f"注意：A、B 的单位不一样（{self.abf.adcUnits[ch_a]} / {other.abf.adcUnits[ch_b]}）", 4000)
+        return self._open_derived(out, lens, name, cmd_map={s: s for s in range(n_sw)}, chans=[ch_a], names=[name])
 
     # ------------------------------------------------------------ 导出
     def export_atf(self):
@@ -4801,6 +4867,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "基线校正 → 新窗口 (Adjust Baseline)…", v("adjust_baseline"))
         act(m, "滤波 → 新窗口 (Filter)…", v("filter_dialog"))
         act(m, "减对照 → 新窗口 (Subtract Control)…", v("subtract_control"))
+        act(m, "通道 / 文件运算 → 新窗口 (Arithmetic)…", v("arithmetic_dialog"))
         m.addSeparator()
         act(m, "结果窗口", self.show_results, needs_view=False)
 

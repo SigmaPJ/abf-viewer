@@ -489,3 +489,20 @@ if d.sweep_count > 1:
     v.toggle("cont")
     check("x unit s when concatenated", v.xunit()[0] == "s" and v._visible_plot_items()[-1].getAxis("bottom").scale == 1.0)
     v.toggle("cont")
+
+# 通道 / 文件运算
+nt = w.tabs.count()
+if d.nch > 1:
+    dd = v.compute_arithmetic(0, v, 1, 0)
+    n_ = int(d.sweep_lens[0])
+    ref = d.scaled(0, 0, n_).astype(np.float64) - d.scaled(1, 0, n_)
+    check("arith channel A-B", dd is not None and dd.nch == 1 and np.allclose(dd.sweep_array(0, 0), ref, atol=1e-3 * (np.ptp(ref) + 1)))
+    check("arith view opens", w.view().data is dd and "−" in w.view().names[0], f"{w.view().names}")
+    w.close_tab(w.tabs.currentIndex()); w.tabs.setCurrentWidget(src)
+dd = v.compute_arithmetic(0, v, 0, 2)
+check("arith (A+A)/2 = A", np.allclose(dd.sweep_array(0, 0), d.scaled(0, 0, int(d.sweep_lens[0])), atol=1e-4))
+w.close_tab(w.tabs.currentIndex()); w.tabs.setCurrentWidget(src)
+check("arith tabs closed", w.tabs.count() == nt and w.view() is src)
+n0 = len(opened)
+v.arithmetic_dialog()
+check("arith dialog opens", len(opened) == n0 + 1)
