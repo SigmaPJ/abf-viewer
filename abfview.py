@@ -23,7 +23,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 APP_NAME = "Gigaseal"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
