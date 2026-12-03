@@ -1,8 +1,10 @@
-# ABF Viewer
+# Gigaseal
 
-一个在 **macOS** 上快速查看 Axon Binary Format（`.abf`，pClamp / Clampex 记录）电生理数据的小工具，浏览体验参考 Clampfit。
+**Gigaseal**（千兆封接，膜片钳的那个 GΩ seal）是一个在 **macOS** 上快速查看 Axon Binary Format（`.abf`，pClamp / Clampex 记录）电生理数据的小工具，浏览体验参考 Clampfit。
 
-*A fast, Clampfit-style viewer for Axon `.abf` electrophysiology files on macOS (also runs from source on Windows/Linux).*
+*Gigaseal — a fast, Clampfit-style viewer for Axon `.abf` electrophysiology files on macOS (also runs from source on Windows/Linux).*
+
+> 0.4.1 及以前叫 ABF Viewer，仓库原名 `abf-viewer`（旧链接会自动跳转）。
 
 ![screenshot](docs/screenshot.png)
 
@@ -40,19 +42,19 @@
 
 到 [Releases](../../releases) 下载对应芯片的 `.dmg`：
 
-- Apple 芯片（M1/M2/M3/M4…）：`ABF-Viewer-x.y.z-macOS-arm64.dmg`
-- Intel：`ABF-Viewer-x.y.z-macOS-x86_64.dmg`
+- Apple 芯片（M1/M2/M3/M4…）：`Gigaseal-x.y.z-macOS-arm64.dmg`
+- Intel：`Gigaseal-x.y.z-macOS-x86_64.dmg`
 
-打开 dmg，把 **ABF Viewer** 拖进“应用程序”。
+打开 dmg，把 **Gigaseal** 拖进“应用程序”。从旧版 ABF Viewer 升级的话，可以把旧的 ABF Viewer.app 删掉。
 
 > **首次打开提示“无法验证开发者”**：应用没有 Apple 开发者签名。打开一次失败后，
 > 到 **系统设置 → 隐私与安全性**，在下方点 **“仍要打开”** 即可。
 > 或者在终端运行：
 > ```
-> xattr -dr com.apple.quarantine "/Applications/ABF Viewer.app"
+> xattr -dr com.apple.quarantine "/Applications/Gigaseal.app"
 > ```
 
-想让双击 `.abf` 默认用它打开：右键任意 `.abf` → 显示简介 → 打开方式选 ABF Viewer → **全部更改**。
+想让双击 `.abf` 默认用它打开：右键任意 `.abf` → 显示简介 → 打开方式选 Gigaseal → **全部更改**。
 
 ## 快捷键
 

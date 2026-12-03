@@ -49,7 +49,7 @@ jobs:
         run: bash packaging/build_macos.sh
 
       - name: Self-test packaged app
-        run: '"dist/ABF Viewer.app/Contents/MacOS/ABF Viewer" --selftest sample/*.abf'
+        run: '"dist/Gigaseal.app/Contents/MacOS/Gigaseal" --selftest sample/*.abf'
 
       - uses: actions/upload-artifact@v4
         with:

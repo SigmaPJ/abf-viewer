@@ -1,14 +1,14 @@
 #!/bin/bash
-# 构建 "ABF Viewer.app" 并打包为 .dmg（在 macOS 上运行；CI 与本地通用）
+# 构建 "Gigaseal.app" 并打包为 .dmg（在 macOS 上运行；CI 与本地通用）
 # 先安装依赖：pip install -r requirements.txt pyinstaller
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-APP="ABF Viewer"
+APP="Gigaseal"
 ARCH="$(uname -m)"
 VERSION="$(${PYTHON:-python3} -c 'import re;print(re.search(r"__version__ = \"(.*?)\"", open("abfview.py").read()).group(1))')"
-DMG="dist/ABF-Viewer-${VERSION}-macOS-${ARCH}.dmg"
-echo "==> ABF Viewer ${VERSION} (${ARCH})"
+DMG="dist/Gigaseal-${VERSION}-macOS-${ARCH}.dmg"
+echo "==> Gigaseal ${VERSION} (${ARCH})"
 
 rm -rf build dist
 mkdir -p build/icon.iconset
@@ -20,7 +20,7 @@ iconutil -c icns build/icon.iconset -o build/icon.icns
 
 ${PYTHON:-python3} -m PyInstaller --noconfirm --windowed --name "$APP" \
   --icon build/icon.icns \
-  --osx-bundle-identifier io.github.sigmapj.abfview \
+  --osx-bundle-identifier io.github.sigmapj.gigaseal \
   --exclude-module matplotlib --exclude-module tkinter \
   abfview.py
 
