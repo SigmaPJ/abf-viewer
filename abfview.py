@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ABF Viewer —— 快速 ABF 查看器（类 Clampfit 浏览体验）
+Gigaseal —— Mac 上快速查看 ABF（膜片钳 / 电生理）数据，操作习惯照着 Clampfit 做
 
 * 只解析文件头 + 内存映射数据：打开任何大小的文件都只要几毫秒
 * 多级 min/max 降采样：每次只画屏幕像素数量级的点，缩放/拖动不卡
@@ -23,8 +23,8 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-__version__ = "0.4.1"
-APP_NAME = "ABF Viewer"
+__version__ = "0.4.2"
+APP_NAME = "Gigaseal"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
 TRACE_COLORS = ["#1f4e9c", "#c0392b", "#1e8449", "#7d3c98", "#d35400", "#5d4037"]
@@ -5251,7 +5251,7 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>Mac 上的 ABF 查看器，操作习惯照着 Clampfit 做。<br>"
-            "<a href='https://github.com/SigmaPJ/abf-viewer'>github.com/SigmaPJ/abf-viewer</a>")
+            "<a href='https://github.com/SigmaPJ/gigaseal'>github.com/SigmaPJ/gigaseal</a>")
 
     def keyPressEvent(self, e):
         # Enter 切换只看当前 sweep ↔ 叠加全部（Clampfit 的 Toggle Sweep List）。
