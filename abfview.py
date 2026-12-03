@@ -23,7 +23,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 APP_NAME = "Gigaseal"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
@@ -80,10 +80,13 @@ Sweep（照 Clampfit）
   双击坐标轴           设置该轴范围；双击绘图区 = 窗口属性
   右键坐标轴 / 绘图区    菜单
   ⇧ + 拖动坐标轴       平移该轴      ⌥ + 拖动坐标轴  拉伸 / 压缩
-  滚轮                缩放；在坐标轴上滚动只缩放该轴
+  滚轮 / 触控板        平移：上下滚 = Y（鼠标所在的通道），左右滚或 ⇧+滚轮 = X；在坐标轴上滚动只平移该轴
+  ⌘ + 滚轮            缩放（在坐标轴上只缩放该轴）
+  按住空格 + 拖动      平移（手形光标；框选模式下也是平移）；不按空格直接拖动绘图区也是平移
   ⌘Z  上一视图    ⇧⌘Z  重做
   Y  全部 Y 自动（数据占 90%）   X  X 全程   ⇧A  满量程   A  全局适配   B  缩放到 cursor 之间
-  ↑ / ↓  X 放大 / 缩小    ⇧↑ / ⇧↓  当前通道 Y 放大 / 缩小    PgUp / PgDn  当前通道 Y 平移
+  ↑ / ↓  X 放大 / 缩小    ⇧↑ / ⇧↓  当前通道 Y 放大 / 缩小
+  ⌥↑ / ⌥↓ 或 PgUp / PgDn  当前通道 Y 上下平移    ⌥← / ⌥→  X 左右平移（每次 1/4 屏）
   F  Y 跟随     Z  绘图区拖动 = 框选缩放     V  缩略图
 
 缩略图（底部）
@@ -1030,9 +1033,37 @@ class AxisButton(pg.GraphicsObject):
         ev.accept()  # 别让按钮上的拖动变成坐标轴框选
 
 
+ZOOM_MODS = QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier  # ⌘ / Ctrl + 滚轮 = 缩放
+
+
+def wheel_pan(vb, ev, axis=None):
+    """滚轮 / 触控板平移（不缩放）：上下滚 = Y 平移，左右滚（或 ⇧+滚轮）= X 平移。
+    触控板按像素走（图跟着手指），鼠标滚轮每格移 10%。axis = 0 / 1：只动 X / Y（在坐标轴上滚动），
+    这时上下滚也用来平移这一个方向（在 X 轴上往下滚 = 往后看）。"""
+    W, H = max(vb.width(), 1.0), max(vb.height(), 1.0)
+    pd = ev.pixelDelta()
+    if not pd.isNull():
+        fh, fv = -pd.x() / W, pd.y() / H
+    else:
+        n = ev.delta() / 120 * 0.1
+        horizontal = (ev.orientation() == QtCore.Qt.Horizontal
+                      or bool(ev.modifiers() & QtCore.Qt.ShiftModifier))
+        fh, fv = (-n, 0.0) if horizontal else (0.0, n)
+    (x0, x1), (y0, y1) = vb.viewRange()
+    if axis == 0:
+        fh, fv = (fh or -fv), 0.0
+    elif axis == 1:
+        fh, fv = 0.0, (fv or -fh)
+    if fh:
+        vb.setXRange(x0 + fh * (x1 - x0), x1 + fh * (x1 - x0), padding=0)
+    if fv:
+        vb.setYRange(y0 + fv * (y1 - y0), y1 + fv * (y1 - y0), padding=0)
+    ev.accept()
+
+
 class DragAxis(pg.AxisItem):
     """Clampfit 式坐标轴：鼠标变放大镜，左键沿轴拖出一段 → 该轴缩放到这一段（拖动时图上显示选区带）；
-    双击：设置该轴范围；右键：菜单；⇧+拖动：平移；⌥+拖动：橡皮筋拉伸；滚轮：只缩放该轴。"""
+    双击：设置该轴范围；右键：菜单；⇧+拖动：平移；⌥+拖动：橡皮筋拉伸；滚轮：沿该轴平移，⌘+滚轮：只缩放该轴。"""
 
     # 由 FileView 注入的回调
     double_clicked = None   # fn(ax, viewbox)
@@ -1044,6 +1075,15 @@ class DragAxis(pg.AxisItem):
         self.setCursor(magnifier_cursor())
         self._buttons = []
         self._bar = None
+
+    def wheelEvent(self, ev):
+        vb = self.linkedView()
+        if vb is None:
+            ev.ignore()
+        elif ev.modifiers() & ZOOM_MODS:
+            super().wheelEvent(ev)
+        else:
+            wheel_pan(vb, ev, 0 if self.orientation in ("top", "bottom") else 1)
 
     def set_bar(self, color):
         """Y 轴最左边的信号栏底色（Clampfit 的 Signal Properties 栏；None = 不画）。"""
@@ -1164,17 +1204,63 @@ class DragAxis(pg.AxisItem):
 
 class DataBox(pg.ViewBox):
     """绘图区：⌘/Ctrl + 拖动 = 区域缩放（Clampfit 的 Zoom Area）；⇧ + 单击 = 把 cursor 拉到视野内；
-    右键 = 中文菜单。其他拖动按当前鼠标模式（平移 / 框选）。"""
+    右键 = 中文菜单。其他拖动按当前鼠标模式（平移 / 框选）；按住空格拖动一律平移。
+    滚轮 / 触控板 = 平移（上下 = Y，左右 = X），⌘ + 滚轮 = 缩放。平移时光标是手形。"""
 
     shift_clicked = None   # fn()
     menu_requested = None  # fn(viewbox, screen_pos)
     left_clicked = None    # fn(viewbox, scene_pos)：单击选中 sweep
     double_clicked = None  # fn(viewbox)
 
+    space_pan = False      # 按住空格（MainWindow 的事件过滤器设置）
+    _hand = None           # 现在套在整个程序上的手形光标："open" / "closed" / None
+    _dragging = False
+
+    @staticmethod
+    def set_hand(kind):
+        """张开的手 = 按住空格、可以拖；握拳 = 正在拖着平移。用 override cursor，坐标轴的放大镜等也一起盖住。"""
+        shape = {"open": QtCore.Qt.OpenHandCursor, "closed": QtCore.Qt.ClosedHandCursor}.get(kind)
+        if DataBox._hand is None and shape is not None:
+            QtWidgets.QApplication.setOverrideCursor(shape)
+        elif DataBox._hand is not None and shape is not None:
+            QtWidgets.QApplication.changeOverrideCursor(shape)
+        elif DataBox._hand is not None:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        DataBox._hand = kind
+
+    @staticmethod
+    def set_space(on):
+        DataBox.space_pan = on
+        if not DataBox._dragging:
+            DataBox.set_hand("open" if on else None)
+
+    def wheelEvent(self, ev, axis=None):
+        if ev.modifiers() & ZOOM_MODS:
+            super().wheelEvent(ev, axis)
+        else:
+            wheel_pan(self, ev, axis)
+
     def mouseDragEvent(self, ev, axis=None):
         if ev.isStart():
-            self._area = (axis is None and ev.button() == QtCore.Qt.LeftButton and
+            self._area = (axis is None and ev.button() == QtCore.Qt.LeftButton and not DataBox.space_pan and
                           bool(ev.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier)))
+            self._pan = (not self._area and ev.button() == QtCore.Qt.LeftButton and
+                         (DataBox.space_pan or self.state["mouseMode"] == pg.ViewBox.PanMode))
+            if self._pan:
+                DataBox._dragging = True
+                DataBox.set_hand("closed")
+        if getattr(self, "_pan", False):
+            mode = self.state["mouseMode"]
+            self.state["mouseMode"] = pg.ViewBox.PanMode
+            try:
+                super().mouseDragEvent(ev, axis)
+            finally:
+                self.state["mouseMode"] = mode
+                if ev.isFinish():
+                    self._pan = False
+                    DataBox._dragging = False
+                    DataBox.set_hand("open" if DataBox.space_pan else None)
+            return
         if getattr(self, "_area", False):
             mode = self.state["mouseMode"]
             self.state["mouseMode"] = pg.ViewBox.RectMode
@@ -3834,6 +3920,12 @@ class FileView(QtWidgets.QWidget):
             v.setYRange(c - h, c + h, padding=0)
 
     @view_step
+    def pan_x(self, k):
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        d = (x1 - x0) * 0.25 * k
+        self.plots[0].setXRange(x0 + d, x1 + d, padding=0)
+
+    @view_step
     def pan_y(self, k):
         for p in [self.plots[self.active_ch]]:
             y0, y1 = p.vb.viewRange()[1]
@@ -4991,6 +5083,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.addWidget(self.tabs)
         self.setCentralWidget(self.stack)
         self.setAcceptDrops(True)
+        QtWidgets.QApplication.instance().installEventFilter(self)  # 按住空格 = 拖动平移（手形光标）
         mode = self.settings.value("window_mode", "tabs")
         if mode in ("tabs", "cascade", "tile", "rows", "cols") and mode != "tabs":
             self.tabs.set_mode(mode)
@@ -5100,8 +5193,10 @@ class MainWindow(QtWidgets.QMainWindow):
         act(z, "X 缩小", v("zoom_x", 2.0), "Down")
         act(z, "当前通道 Y 放大", v("zoom_y", 0.5), "Shift+Up")
         act(z, "当前通道 Y 缩小", v("zoom_y", 2.0), "Shift+Down")
-        act(z, "当前通道 Y 上移", v("pan_y", +1), "PgUp")
-        act(z, "当前通道 Y 下移", v("pan_y", -1), "PgDown")
+        act(z, "当前通道 Y 上移", v("pan_y", +1), "PgUp", alias=("Alt+Up",))
+        act(z, "当前通道 Y 下移", v("pan_y", -1), "PgDown", alias=("Alt+Down",))
+        act(z, "X 左移", v("pan_x", -1), "Alt+Left")
+        act(z, "X 右移", v("pan_x", +1), "Alt+Right")
         z.addSeparator()
         act(z, "框选缩放（绘图区拖动）", v("toggle_rect"), "Z", check=lambda w: w.rect_mode)
         act(z, "Y 跟随", v("toggle_follow"), "F", check=lambda w: w.y_follow)
@@ -5251,7 +5346,23 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.about(
             self, f"关于 {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br>Mac 上的 ABF 查看器，操作习惯照着 Clampfit 做。<br>"
+            "感谢李硕师兄：做这个软件是他的点子。<br>"
             "<a href='https://github.com/SigmaPJ/gigaseal'>github.com/SigmaPJ/gigaseal</a>")
+
+    def eventFilter(self, obj, e):
+        """按住空格：绘图区拖动一律平移，光标变成张开的手，拖的时候握拳。输入框里的空格照常输入。"""
+        t = e.type()
+        if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease) and e.key() == QtCore.Qt.Key_Space:
+            fw = QtWidgets.QApplication.focusWidget()
+            typing = isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox, QtWidgets.QTextEdit,
+                                     QtWidgets.QPlainTextEdit, QtWidgets.QComboBox))
+            if not typing and self.isActiveWindow() and self.view() is not None:
+                if not e.isAutoRepeat():
+                    DataBox.set_space(t == QtCore.QEvent.KeyPress)
+                return True
+        elif t == QtCore.QEvent.ApplicationDeactivate and DataBox.space_pan:
+            DataBox.set_space(False)  # 切到别的程序时松开，免得手形光标卡住
+        return super().eventFilter(obj, e)
 
     def keyPressEvent(self, e):
         # Enter 切换只看当前 sweep ↔ 叠加全部（Clampfit 的 Toggle Sweep List）。

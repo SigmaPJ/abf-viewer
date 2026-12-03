@@ -89,6 +89,15 @@ ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、
   用户的数据里 tag 几乎全是 External tag（刺激触发），用来逐个刺激比较波形。测试：`tests/tag_align_test.py . <有 tag 的 abf>...`。
 - 用户的 426 个 episodic 文件里 265 个 sweep 之间有空档。测试：`tests/continuous_test.py . <pyABF 的 data/abfs 目录>`。
 
+## 已完成（0.4.3，2026-12-03）
+
+- 滚轮 / 触控板改成平移（用户要求，不再缩放）：`wheel_pan()`，上下 = Y（鼠标所在通道），左右或 ⇧+滚轮 = X；
+  在坐标轴上滚只动该轴；⌘ / Ctrl + 滚轮（`ZOOM_MODS`）才是原来的缩放。
+- 按住空格拖动 = 平移（框选模式下也是），光标张开的手 / 拖动时握拳：`MainWindow.eventFilter` 抓空格（输入框里不抓），
+  `DataBox.set_space` / `set_hand` 用 override cursor；普通平移拖动也会握拳。
+- ⌥↑↓ = 当前通道 Y 平移（Mac 笔记本没有 PgUp / PgDn），⌥←→ = X 平移 1/4 屏。测试：`tests/wheel_pan_test.py . <file.abf>`。
+- README 致谢 / 关于框：李硕师兄（做这个软件是他的点子）。
+
 ## 可以继续做
 
 - Analyze 菜单的其余部分：模板匹配的事件检测（现在只有阈值检测 `detect_events`）、更多拟合函数（Boltzmann 等）。
