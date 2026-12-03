@@ -82,6 +82,8 @@ ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、
   `_cont_envelope` 按真实时间时每条可见 sweep 取一段、中间 NaN 断开。没有空档的文件走原来的拼接路径。
 - pyabf 的 `tagSweeps` = tag 时间 ÷ sweep 长度，sweep 之间有空档时会指到不存在的 sweep；现在 tag 一律用 `data.tag_pos`。
 - F9 / ⇧F9（Append / Write Cursors）写到结果窗口 “Cursors” 页；⌘F6 / ⇧⌘F6 切窗口；⌥↩ 文件头信息。
+- N / ⇧N（`step_tag_aligned`）：跳到下一个 / 上一个 tag，并让它停在当前 tag 的屏幕位置（缩放不变，视野里的 cursor 跟着平移）。
+  用户的数据里 tag 几乎全是 External tag（刺激触发），用来逐个刺激比较波形。测试：`tests/tag_align_test.py . <有 tag 的 abf>...`。
 - 用户的 426 个 episodic 文件里 265 个 sweep 之间有空档。测试：`tests/continuous_test.py . <pyABF 的 data/abfs 目录>`。
 
 ## 可以继续做

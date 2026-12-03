@@ -109,7 +109,8 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
   分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
 Tag
-  G / ⇧G         下一个 / 上一个 tag     ⌘⇧G  转到 tag…（列表）
+  G / ⇧G         下一个 / 上一个 tag（居中）     ⌘⇧G  转到 tag…（列表）
+  N / ⇧N         下一个 / 上一个 tag，停在当前 tag 的屏幕位置（缩放不变，视野里的 cursor 跟着移），逐个比较刺激后的波形
 """
 
 
@@ -4739,6 +4740,57 @@ class FileView(QtWidgets.QWidget):
         cur = self._current_tag if self._current_tag is not None else (-1 if k > 0 else n)
         self.jump_to_tag(int(np.clip(cur + k, 0, n - 1)))
 
+    def _reference_tag(self, x0, x1):
+        """对齐跳 tag 的参照：当前 tag 在视野里就用它，否则用视野里离中间最近的 tag；视野里没有 tag 返回 None。"""
+        c = self._current_tag
+        if c is not None and c < len(self.abf.tagComments):
+            x = self._tag_x(c)
+            if x is not None and x0 <= x <= x1:
+                return c
+        mid, best = (x0 + x1) / 2, None
+        for i in range(len(self.abf.tagComments)):
+            x = self._tag_x(i)
+            if x is not None and x0 <= x <= x1 and (best is None or abs(x - mid) < best[0]):
+                best = (abs(x - mid), i)
+        return None if best is None else best[1]
+
+    @view_step
+    def step_tag_aligned(self, k):
+        """N / ⇧N：跳到下一个 / 上一个 tag，并让它停在当前 tag 在屏幕上的位置（缩放不变），
+        方便逐个刺激比较波形。视野里的 cursor 跟着一起移，读数对着同一段相对位置。"""
+        n = len(self.abf.tagComments)
+        if not n:
+            self.status.emit("这个文件没有 tag", 2000)
+            return
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        ref = self._reference_tag(x0, x1)
+        if ref is None:  # 视野里没有 tag：退回普通的跳 tag（居中）
+            self.next_tag(k)
+            return
+        j = ref + k
+        if not 0 <= j < n:
+            self.status.emit("已经是最后一个 tag" if k > 0 else "已经是第一个 tag", 1500)
+            return
+        xr = self._tag_x(ref)
+        if not self.continuous and self.data.sweep_count > 1:
+            self.set_sweep(self.data.tag_pos[j][0])
+        xj = self._tag_x(j)
+        if xj is None:
+            return
+        dx = xj - xr
+        self.plots[0].setXRange(x0 + dx, x1 + dx, padding=0)
+        lo, hi = self._x_extent()
+        for c, t in list(self.cursor_pos.items()):
+            if t is not None and x0 <= t <= x1:
+                self._set_cursor(c, float(np.clip(t + dx, lo, hi)))
+        self._refresh_cursor_visibility()
+        self._schedule_readout()
+        self._current_tag = j
+        self._draw_tags()
+        self.tag_list.setCurrentRow(j)
+        a = self.abf
+        self.status.emit(f"Tag {j + 1} / {n}: {a.tagComments[j]}  @ {a.tagTimesSec[j]:.3f} s（Δ {dx:.4g} s）", 4000)
+
     def _on_mouse(self, p, pos):
         if not p.sceneBoundingRect().contains(pos):
             return
@@ -5108,6 +5160,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "转到 tag…", v("go_to_tag"), "Ctrl+Shift+G")
         act(m, "下一个 tag", v("next_tag", +1), "G")
         act(m, "上一个 tag", v("next_tag", -1), "Shift+G")
+        act(m, "下一个 tag，停在同一屏幕位置", v("step_tag_aligned", +1), "N")
+        act(m, "上一个 tag，停在同一屏幕位置", v("step_tag_aligned", -1), "Shift+N")
 
         self.window_menu = mb.addMenu("窗口")
         self.window_menu.aboutToShow.connect(self._fill_window_menu)
