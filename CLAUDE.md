@@ -73,9 +73,19 @@ ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、
 修了：关闭正在建金字塔的文件段错误、平直曲线画成虚线、上千 tag 打开慢、外接盘冷打开慢、超大区间分析吃内存。
 在用户 `/Volumes/NERCN电生理/` 的真实数据上（全部是单通道；gap-free / episodic；int16 和 float32）抽 55 个文件跑过全套操作，0 错误。
 
+## 已完成（0.4.1，2026-12-03）
+
+- 视图 ▸ 数据显示：Sweep / 连续（Continuous，按真实时间、sweep 之间留空）/ 拼接（Concatenated）。
+  `AbfData._acq_starts()` 从 synch array 读每条 sweep 的开始时间（ABF2：`lStart × fSynchTimeUnit µs`，单位为 0 时按样点；
+  ABF1：pyabf 不解析，直接读 `lSynchArrayPtr` 处的 int32 对），`_init_timing()` 得到 `sweep_times`、`has_gaps`、`tag_pos`。
+  FileView 里连续显示的“横坐标 ↔ 样点号”统一走 `_t2i` / `_i2t`（以及 `_t_index` / `_index_t`，sweep 显示时退化成 t×fs）；
+  `_cont_envelope` 按真实时间时每条可见 sweep 取一段、中间 NaN 断开。没有空档的文件走原来的拼接路径。
+- pyabf 的 `tagSweeps` = tag 时间 ÷ sweep 长度，sweep 之间有空档时会指到不存在的 sweep；现在 tag 一律用 `data.tag_pos`。
+- F9 / ⇧F9（Append / Write Cursors）写到结果窗口 “Cursors” 页；⌘F6 / ⇧⌘F6 切窗口；⌥↩ 文件头信息。
+- 用户的 426 个 episodic 文件里 265 个 sweep 之间有空档。测试：`tests/continuous_test.py . <pyABF 的 data/abfs 目录>`。
+
 ## 可以继续做
 
-- 真正的 Continuous 显示（episodic 文件按真实时间、sweep 之间留空），现在的“拼接”是 Concatenated。
 - Analyze 菜单的其余部分：模板匹配的事件检测（现在只有阈值检测 `detect_events`）、更多拟合函数（Boltzmann 等）。
 - 交互测试：`QT_QPA_PLATFORM=offscreen python tests/interact_test.py . <file.abf> [<big.abf>]`（QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速；
   新功能的用例在 `tests/interact_test_040.py`，在同一个命名空间里 exec）。测试用环境变量 `ABFVIEW_SETTINGS` 换一个 QSettings（`abfview-test`，开头清空），`--selftest` 用 `abfview-selftest`，不碰平时的设置。

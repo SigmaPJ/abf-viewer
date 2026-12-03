@@ -348,7 +348,8 @@ ab = pyabf.ABF(os.path.join(tmp, "out.abf"))
 ab.setSweep(0)
 s_ref = v._work_sweeps(0)[0]
 nref = len(ab.sweepY)
-check("saved ABF readable", np.allclose(ab.sweepY, d.scaled(v.active_ch, int(d.sweep_starts[s_ref]), int(d.sweep_starts[s_ref]) + nref), rtol=0, atol=np.ptp(ab.sweepY) / 30000 + 1e-6)
+# 存盘的缩放按所有存下来的 sweep 的范围算，误差 ≤ 半个量化步长 ≈ 全文件范围 / 64000
+check("saved ABF readable", np.allclose(ab.sweepY, d.scaled(v.active_ch, int(d.sweep_starts[s_ref]), int(d.sweep_starts[s_ref]) + nref), rtol=0, atol=np.ptp(ab.data) / 30000 + 1e-6)
       and ab.sweepCount == len(v._work_sweeps(0)) and ab.sampleRate == int(d.fs), f"{ab.sweepCount} {ab.sampleRate}")
 ad = abfview.AbfData(os.path.join(tmp, "out.abf"))
 check("saved ABF opens in viewer", ad.sweep_count == ab.sweepCount and np.allclose(ad.value(0, 3), ab.sweepY[3]))
@@ -402,9 +403,10 @@ edges, counts = v.compute_histogram(50, 0, 0, show=True)
 check("histogram counts", counts.sum() == len(y_) and len(edges) == 51)
 fq, psd = v.compute_spectrum(8, 0, 0, show=True)
 check("spectrum", len(fq) == len(psd) and np.all(psd >= 0) and fq[-1] <= d.fs / 2 + 1e-9)
-# Parseval：PSD 积分 ≈ 方差
-var = np.var(y_.astype(np.float64))
-check("spectrum ~ variance", 0.5 * var < np.trapezoid(psd, fq) < 1.6 * var, f"{np.trapezoid(psd, fq)} vs {var}")
+# Parseval：平稳噪声的 PSD 积分 ≈ 方差（真实数据里有阶跃时 Welch 逐段去均值会丢掉低频，不能直接比）
+_noise = np.random.default_rng(0).normal(0, 3.0, 200_000)
+_f, _p = abfview.power_spectrum(_noise, d.fs, 8)
+check("spectrum ~ variance", 0.9 * 9.0 < np.trapezoid(_p, _f) < 1.1 * 9.0, f"{np.trapezoid(_p, _f)} vs 9")
 for g in list(getattr(v, "_graphs", [])):
     g.close()
 n0 = len(opened)

@@ -15,7 +15,8 @@
 - **界面照着 Clampfit 的分析窗口做**：菜单栏 文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，图标工具栏，
   顶部灰色 cursor 条（三角手柄 + 编号），左侧信号栏（当前通道深灰），当前 sweep 红色、其余黑色
 - **照搬 Clampfit 的 sweep 操作**：episodic 文件打开就叠加显示全部 sweep；单击曲线选中 sweep，Enter 在“只看当前 / 选中的 / 全部”之间切换，⌫ 隐藏 sweep，
-  选择 sweep（`3,10..13,15`），错开排列（Distribute Traces），拼接显示带分隔线，⇧PgUp/PgDn 切换当前通道
+  选择 sweep（`3,10..13,15`），错开排列（Distribute Traces），⇧PgUp/PgDn 切换当前通道
+- **三种数据显示（Clampfit 的 View ▸ Data Display）**：Sweep（叠加）、连续 Continuous（按每条 sweep 的真实开始时间排，sweep 之间留空，比如 0.8 s 的 sweep 每 8 s 一条）、拼接 Concatenated（首尾相接，带分隔线）；T 在 Sweep 和连续之间切换
 - **照搬 Clampfit 的 cursor 操作**：数字键选中 cursor，←→ / ⇧←→ / ⌘←→ 按像素 / 20 像素 / 样点移动，cursor 数值框，
   Cursor 属性（按时间 / 样点号 / tag 移动，F4 重复），转到 cursor / 转到 tag
 - **Analyze 菜单**：拟合（单指数 / 双指数 / 直线，蓝色拟合曲线叠在图上，τ、幅度、R² 进结果窗口），
@@ -60,12 +61,12 @@
 | 操作 | 按键 |
 |---|---|
 | 打开（可多选） / 关闭 | ⌘O / ⌘W |
-| 切换标签页 | ⌘⇧] ⌘⇧[ 或 ⌃Tab，⌘1…⌘9 |
+| 切换窗口 | ⌘F6 / ⇧⌘F6、⌘⇧] ⌘⇧[ 或 ⌃Tab，⌘1…⌘9 |
 | 同文件夹下一个 / 上一个文件 | F8 / ⇧F8（或 `]` / `[`） |
 | 下一个 / 上一个 sweep | `.` / `,`（没选中 cursor 时也可 → / ←） |
 | 切换 sweep 列表（只看当前 → 选中的 → 全部） | Enter |
 | 叠加多条 sweep / 隐藏当前 sweep / 选择 sweep | O / ⌫ / ⌘⇧S |
-| 拼接显示 / 命令波形 | T / C |
+| Sweep ↔ 连续显示（视图 ▸ 数据显示 选连续 / 拼接） / 命令波形 | T / C |
 | 上一个 / 下一个通道 | ⇧PgUp / ⇧PgDn |
 | 上一视图 / 重做 | ⌘Z / ⇧⌘Z |
 | 全部 Y 自动 / X 全程 / 满量程 / 全局适配 | Y / X / ⇧A / A |
@@ -78,10 +79,11 @@
 | 取消选中 cursor / 重复相对移动 | Esc / F4、⇧F4 |
 | 显示 / 隐藏 cursor 竖线 | 0 或 K |
 | 统计 / 拟合 / 阈值检测 / Quick I-V | ⌘⇧T / ⌘⇧F / ⌘⇧E / ⌘⇧I |
+| cursor 读数追加 / 覆盖写入结果窗口（Append / Write Cursors） | F9 / ⇧F9 |
 | 复制 cursor 读数 / 复制图像 | ⇧⌘C / ⌘C |
 | 存成 ABF（当前通道） / 导出图片 | ⌘S / ⌘E |
 | 下一个 / 上一个 tag / 转到 tag | G / ⇧G / ⌘⇧G |
-| ABF 头信息 / 帮助 | I / H |
+| ABF 头信息 / 帮助 | I 或 ⌥↩ / H |
 
 鼠标：
 
