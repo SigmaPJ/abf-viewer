@@ -23,7 +23,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 APP_NAME = "ABF Viewer"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
@@ -50,20 +50,21 @@ HELP_TEXT = """\
   ⌘O            打开（可多选，每个文件一个标签页；也可拖入窗口）
   ⌘W            关闭当前文件
   F8 / ⇧F8      换成同文件夹的下一个 / 上一个 ABF（也可 ] / [）
-  ⌘⇧] / ⌘⇧[     下一个 / 上一个标签页（也可 ⌃Tab）  ⌘1…⌘9  第 n 个标签页
-  I             文件头信息      ⌘E  导出图片      ⌘C  复制图像（贴进 PPT / Word）
+  ⌘⇧] / ⌘⇧[     下一个 / 上一个窗口（也可 ⌃Tab、⌘F6 / ⇧⌘F6）  ⌘1…⌘9  第 n 个窗口
+  I 或 ⌥↩       文件头信息      ⌘E  导出图片      ⌘C  复制图像（贴进 PPT / Word）
   P             显示 / 隐藏右侧信息面板
   窗口菜单        标签页 / 层叠 / 平铺 / 上下排列 / 左右排列（几个文件并排对比）
 
 Sweep（照 Clampfit）
-  . / ,         下一个 / 上一个 sweep（按不按 ⇧ 都行）；拼接显示时左右平移半屏
+  . / ,         下一个 / 上一个 sweep（按不按 ⇧ 都行）；连续 / 拼接显示时左右平移半屏
   ← / →         同上（没有选中 cursor 的时候）
   Home / End    第一个 / 最后一个 sweep
   Enter         切换 sweep 列表：只看当前 → 选中的 → 全部
   O             叠加多条 sweep 开 / 关
   单击曲线       选中那条 sweep（变红，其余黑色）
   ⌫ / Del       隐藏当前 sweep          ⌘⇧S  选择 sweep（3,10..13,15 这种写法）
-  T             sweep 显示 ↔ 拼接显示（sweep 之间有分隔线）
+  T             sweep 显示 ↔ 连续显示（视图 ▸ 数据显示里选“连续”或“拼接”）
+                连续 (Continuous)：按真实时间排，sweep 之间留空；拼接 (Concatenated)：首尾相接
   视图 ▸ 错开排列   叠加的 sweep 上下错开（Distribute Traces）
   C             刺激命令波形
 
@@ -97,7 +98,7 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
   F4 / ⇧F4       重复 / 反向重复上一次相对移动
   ⇧ + 单击绘图区   把 cursor 拉到视野里（Bring Cursors）
   0 或 K          显示 / 隐藏 cursor 竖线     右键 cursor = cursor 菜单（数值框、转到 cursor…）
-  ⇧⌘C            复制读数
+  F9 / ⇧F9       cursor 读数追加 / 覆盖到结果窗口（Append / Write Cursors）   ⇧⌘C  复制读数
 
 分析
   ⌘⇧T            统计（cursor 之间的峰值、面积、上升时间、半高宽、斜率…），结果进结果窗口
@@ -108,7 +109,8 @@ Cursor（顶部灰条里是 cursor 的三角手柄和编号）
   分析 ▸ 平均      叠加显示的 sweep 的平均（绿色），文件 ▸ 存平均为 CSV
 
 Tag
-  G / ⇧G         下一个 / 上一个 tag     ⌘⇧G  转到 tag…（列表）
+  G / ⇧G         下一个 / 上一个 tag（居中）     ⌘⇧G  转到 tag…（列表）
+  N / ⇧N         下一个 / 上一个 tag，停在当前 tag 的屏幕位置（缩放不变，视野里的 cursor 跟着移），逐个比较刺激后的波形
 """
 
 
@@ -216,6 +218,7 @@ class AbfData:
         self.sweep_lens = np.minimum(lens[keep], total - self.sweep_starts)
         self.sweep_count = len(self.sweep_starts)
         self.max_sweep_len = int(self.sweep_lens.max()) if self.sweep_count else 0
+        self._init_timing(self._acq_starts())
 
         self._pyr = {}
         self._pyr_lock = threading.Lock()
@@ -227,6 +230,51 @@ class AbfData:
             self._thread.start()
 
     # ------------------------------------------------------------------
+    def _acq_starts(self):
+        """各 sweep 在采集时钟上的开始时间（s），来自 synch array；读不到返回 None。"""
+        a = self.abf
+        if self.sweep_count <= 1:
+            return None
+        try:
+            if a.abfVersion["major"] == 1:
+                h = a._headerV1
+                if not h.lSynchArrayPtr or h.lSynchArraySize < self.sweep_count:
+                    return None
+                arr = np.fromfile(self.path, dtype="<i4", count=2 * h.lSynchArraySize, offset=h.lSynchArrayPtr * 512)
+                st, unit = arr[0::2].astype(np.float64), h.fSynchTimeUnit
+            else:
+                st, unit = np.asarray(a._synchArraySection.lStart, dtype=np.float64), a._protocolSection.fSynchTimeUnit
+        except Exception:
+            return None
+        if len(st) < self.sweep_count:
+            return None
+        return st[:self.sweep_count] * (unit * 1e-6 if unit else 1.0 / (self.fs * self.nch))
+
+    def _init_timing(self, acq):
+        """连续显示（Clampfit 的 Continuous）用：sweep_times = 各 sweep 的真实开始时间（第一条为 0），
+        tag_pos = 每个 tag 落在哪条 sweep、离 sweep 开头多少秒。
+        pyabf 的 tagSweeps 是 tag 时间 ÷ sweep 长度，sweep 之间有空档时会算错 sweep，这里按 synch 的开始时间找。
+        开始时间缺失或不合理（倒退、和前一条重叠）就当作首尾相接。"""
+        lens = self.sweep_lens / self.fs
+        cum = np.concatenate([[0.0], np.cumsum(lens)[:-1]])
+        if acq is not None and (len(acq) != self.sweep_count or not np.all(np.isfinite(acq))
+                                or np.any(np.diff(acq) < lens[:-1] - 2 / self.fs)):
+            acq = None
+        self.acq0 = float(acq[0]) if acq is not None else 0.0
+        self.sweep_times = cum if acq is None else acq - acq[0]
+        self.has_gaps = bool(np.any(self.sweep_times - cum > 2 / self.fs))
+        base = cum if acq is None else acq  # tag 时间和 synch 是同一个时钟
+        self.tag_pos = []
+        for T in getattr(self.abf, "tagTimesSec", None) or []:
+            if self.sweep_count <= 1:
+                self.tag_pos.append((0, float(T)))
+                continue
+            k = int(np.clip(np.searchsorted(base, T, "right") - 1, 0, self.sweep_count - 1))
+            # 落在空档里：归到离得近的那条（前一条的末尾或后一条的开头）
+            if k + 1 < self.sweep_count and T - base[k] > lens[k] and base[k + 1] - T < T - base[k] - lens[k]:
+                k += 1
+            self.tag_pos.append((k, float(T - base[k])))
+
     def close(self):
         # 后台线程还在读 memmap 的时候不能关，否则线程里直接段错误（关标签页 / F8 连按时会碰到）；
         # 交给线程读完当前通道后自己关
@@ -460,8 +508,14 @@ class DerivedData(AbfData):
         a.sweepLengthSec = self.max_sweep_len / self.fs
         if not keep_tags:
             a.tagComments, a.tagTimesSec, a.tagSweeps, a._tagSection = [], [], [], None
-        a.headerText = f"{label}（由 {os.path.basename(src.path)} 计算，未保存）\n\n" + getattr(src.abf, "headerText", "")
+        # 每条结果 sweep 对应原文件的哪条：都对得上就沿用原文件的真实开始时间（连续显示时留出空档）
         self._cmd_map = cmd_map or {}
+        src_idx = [self._cmd_map.get(i) for i in range(self.sweep_count)]
+        acq = None
+        if self.sweep_count > 1 and all(k is not None for k in src_idx):
+            acq = src.sweep_times[src_idx] + src.acq0
+        self._init_timing(acq)
+        a.headerText = f"{label}（由 {os.path.basename(src.path)} 计算，未保存）\n\n" + getattr(src.abf, "headerText", "")
         self._pyr, self._pyr_lock, self._cmd = {}, threading.Lock(), {}
         self._closed, self._thread = False, None
         if self.npts > 200_000:
@@ -614,6 +668,8 @@ def segment_stats(y, fs, t0, base=0.0, polarity="pos"):
 
 
 # ======================================================== 曲线拟合（Clampfit 的 Analyze ▸ Fit，常用的几种）
+CURSOR_COLUMNS = ["文件", "Sweep", "通道", "单位", "t1 (s)", "y1", "t2 (s)", "y2", "t3 (s)", "y3", "t4 (s)", "y4",
+                  "Δt12 (s)", "Δy12", "Δt34 (s)", "Δy34"]
 FIT_COLUMNS = ["文件", "Sweep", "通道", "函数", "区间起 (s)", "区间止 (s)", "A1", "τ1 (ms)", "A2", "τ2 (ms)",
                "C（稳态）", "斜率 (单位/s)", "截距", "加权 τ (ms)", "SSE", "R²"]
 FIT_FUNCS = ("单指数 A·e^(−t/τ) + C", "双指数 A1·e^(−t/τ1) + A2·e^(−t/τ2) + C", "直线 a·t + b")
@@ -1663,7 +1719,8 @@ class ResultsWindow(QtWidgets.QWidget):
                 return cols
         return []
 
-    def add_rows(self, rows, sheet="统计", columns=STAT_COLUMNS):
+    def add_rows(self, rows, sheet="统计", columns=STAT_COLUMNS, replace=0):
+        """replace > 0：先删掉这一页最后 replace 行（Write Cursors 覆盖上一次写的那几行）。"""
         if sheet not in self.sheets:
             t = QtWidgets.QTableWidget(0, len(columns))
             t.setHorizontalHeaderLabels(columns)
@@ -1674,6 +1731,8 @@ class ResultsWindow(QtWidgets.QWidget):
             self.tabs.addTab(t, sheet)
         t = self.sheets[sheet][0]
         self.tabs.setCurrentWidget(t)
+        for _ in range(min(replace, t.rowCount())):
+            t.removeRow(t.rowCount() - 1)
         for r in rows:
             i = t.rowCount()
             t.insertRow(i)
@@ -1904,6 +1963,9 @@ class FileView(QtWidgets.QWidget):
         st = state or {}
         self.sweep = 0
         self.continuous = data.sweep_count <= 1 or (st.get("continuous", False) and data.sweep_count > 1)
+        # 连续显示的两种（Clampfit 的 View > Data Display）：True = Continuous，按真实时间排、sweep 之间留空；
+        # False = Concatenated，sweep 首尾相接。sweep 之间本来就没有空档的文件两种一样
+        self.cont_real = st.get("cont_real", True)
         # 同 Clampfit：episodic 文件一打开就叠加显示全部 sweep（当前 sweep 红、其余黑）
         self.overlay = st.get("overlay", True) and data.sweep_count > 1
         self.show_cmd = st.get("show_cmd", False)
@@ -1981,7 +2043,7 @@ class FileView(QtWidgets.QWidget):
         return (self.data.nch, self.data.max_sweep_len, self.data.fs)
 
     def state(self):
-        return dict(continuous=self.continuous, overlay=self.overlay, show_cmd=self.show_cmd,
+        return dict(continuous=self.continuous, cont_real=self.cont_real, overlay=self.overlay, show_cmd=self.show_cmd,
                     cursors_on=self.cursors_on, rect_mode=self.rect_mode, cursor_pos=dict(self.cursor_pos),
                     y_follow=self.y_follow, show_overview=self.show_overview,
                     sweep_sel=self.sweep_sel.tolist(), overlay_all=self.overlay_all, active_ch=self.active_ch,
@@ -2291,7 +2353,7 @@ class FileView(QtWidgets.QWidget):
         self.sweep_spin.valueChanged.connect(lambda v: self.set_sweep(v - 1))
         gl.addWidget(self.sweep_spin, 0, 0)
         gl.addWidget(QtWidgets.QLabel(f"/ {d.sweep_count}"), 0, 1)
-        self.cb_cont = QtWidgets.QCheckBox("拼接显示 (T)" if d.sweep_count > 1 else "连续显示")
+        self.cb_cont = QtWidgets.QCheckBox("连续显示 (T)")
         self.cb_overlay = QtWidgets.QCheckBox("叠加多条 sweep (O / Enter)")
         self.cb_cmd = QtWidgets.QCheckBox("命令波形 (C)")
         for cb, val in ((self.cb_cont, self.continuous), (self.cb_overlay, self.overlay), (self.cb_cmd, self.show_cmd)):
@@ -2376,7 +2438,7 @@ class FileView(QtWidgets.QWidget):
         self.tag_list = QtWidgets.QListWidget()
         self.tag_list.setFocusPolicy(QtCore.Qt.ClickFocus)
         for i, (t, c) in enumerate(zip(a.tagTimesSec, a.tagComments)):
-            sw = int(np.floor(a.tagSweeps[i])) + 1 if d.sweep_count > 1 else None
+            sw = d.tag_pos[i][0] + 1 if d.sweep_count > 1 else None
             self.tag_list.addItem(f"{i + 1:>2}. {t:9.3f} s" + (f"  (sweep {sw})" if sw else "") + f"   {c}")
         if not a.tagComments:
             self.tag_list.addItem("（无 tag）")
@@ -2411,7 +2473,7 @@ class FileView(QtWidgets.QWidget):
             if p is last:
                 ax.setStyle(showValues=True)
                 ax.setHeight(None)
-                ax.setLabel(f"Time ({u})" + ("  [拼接]" if self.continuous and self.data.sweep_count > 1 else ""))
+                ax.setLabel(f"Time ({u})" + (f"  [{self.display_mode_name()}]" if self.continuous and self.data.sweep_count > 1 else ""))
             else:
                 ax.setStyle(showValues=False)
                 ax.setLabel("")
@@ -2449,8 +2511,74 @@ class FileView(QtWidgets.QWidget):
     def _x_extent(self):
         d = self.data
         if self.continuous:
-            return 0.0, d.npts / d.fs
+            xs = self._sweep_x()
+            return 0.0, float(xs[-1] + d.sweep_lens[-1] / d.fs)
         return 0.0, d.sweep_lens[self.sweep] / d.fs
+
+    def display_mode(self):
+        """'sweeps' / 'continuous'（按真实时间，留空档）/ 'concat'（首尾相接）。"""
+        if not self.continuous:
+            return "sweeps"
+        return "continuous" if self.cont_real or self.data.sweep_count <= 1 else "concat"
+
+    def display_mode_name(self):
+        return {"sweeps": "Sweep", "continuous": "连续", "concat": "拼接"}[self.display_mode()]
+
+    def _real_time(self):
+        """连续显示、按真实时间排，而且 sweep 之间确实有空档（没有空档时和拼接一样，走简单的路）。"""
+        return self.continuous and self.cont_real and self.data.has_gaps
+
+    def _sweep_x(self):
+        """连续显示时各 sweep 开头的横坐标（秒）。"""
+        d = self.data
+        return d.sweep_times if self._real_time() else d.sweep_starts / d.fs
+
+    def _t2i(self, t):
+        """连续显示：横坐标 → 全文件样点号。落在 sweep 之间的空档里时取前一条 sweep 的最后一点。"""
+        d = self.data
+        xs = self._sweep_x()
+        k = int(np.clip(np.searchsorted(xs, t, "right") - 1, 0, d.sweep_count - 1))
+        return int(d.sweep_starts[k] + np.clip(round((t - xs[k]) * d.fs), 0, d.sweep_lens[k] - 1))
+
+    def _i2t(self, i):
+        """连续显示：全文件样点号（可以是数组）→ 横坐标。"""
+        d = self.data
+        i = np.asarray(i)
+        k = np.clip(np.searchsorted(d.sweep_starts, i, "right") - 1, 0, d.sweep_count - 1)
+        return self._sweep_x()[k] + (i - d.sweep_starts[k]) / d.fs
+
+    def _t_index(self, t, s0, n):
+        """横坐标 t → 样点号（绝对）。sweep 显示时 t 是 sweep [s0, s0+n) 里的时间；连续显示按 _t2i 换算。"""
+        if self.continuous:
+            return self._t2i(t)
+        return s0 + int(np.clip(round(t * self.data.fs), 0, n - 1))
+
+    def _index_t(self, i, s0):
+        """样点号（绝对，可以是数组）→ 横坐标，_t_index 的反过程。"""
+        if self.continuous:
+            return self._i2t(i)
+        return (np.asarray(i) - s0) / self.data.fs
+
+    def _cont_envelope(self, ch, xa, xb, width, block=False):
+        """连续显示的显示数组。按真实时间排时每条可见的 sweep 各取一段，中间用 NaN 断开（空档不连线）。"""
+        d = self.data
+        if not self._real_time():
+            r = d.envelope(ch, 0, d.npts, 0.0, xa, xb, width, block=block)
+            return r, d.approx
+        xs, lens = d.sweep_times, d.sweep_lens / d.fs
+        vis = np.flatnonzero((xs <= xb) & (xs + lens >= xa))
+        px = width / max(xb - xa, 1e-12)
+        X, Y, approx = [], [], False
+        for k in vis:
+            w = max(int(lens[k] * px), 1)
+            r = d.envelope(ch, int(d.sweep_starts[k]), int(d.sweep_lens[k]), float(xs[k]), xa, xb, w, block=block)
+            approx = approx or d.approx
+            if r is not None:
+                X += [r[0], [np.nan]]
+                Y += [r[1], [np.nan]]
+        if not X:
+            return None, approx
+        return (np.concatenate(X), np.concatenate(Y).astype(np.float32)), approx
 
     def shown_sweeps(self):
         """正在显示的 sweep（Clampfit 的 Toggle Sweep List：只看当前 / Select Sweeps 选中的 / 全部）。"""
@@ -2478,7 +2606,7 @@ class FileView(QtWidgets.QWidget):
 
     def _index_at(self, t):
         s0, n, xoff = self._segments()[0]
-        return s0 + int(np.clip(round((t - xoff) * self.data.fs), 0, n - 1))
+        return self._t_index(t - xoff, s0, n)
 
     # ------------------------------------------------------------ 绘制
     def _schedule(self):
@@ -2488,7 +2616,7 @@ class FileView(QtWidgets.QWidget):
     def _content_changed(self):
         """sweep / 模式变化：重画曲线、tag、标题、读数。"""
         d = self.data
-        seps = d.sweep_starts[1:] / d.fs if self.continuous and d.sweep_count > 1 else []
+        seps = self._sweep_x()[1:] if self.continuous and d.sweep_count > 1 and not self._real_time() else []
         for sep in self._seps:
             sep.set_x(seps)
         self._redraw_curves()
@@ -2510,8 +2638,12 @@ class FileView(QtWidgets.QWidget):
             if not self.ch_checks[ch].isChecked():
                 continue
             off = self._offsets(ch, shown) if multi else {}
-            r = d.envelope(ch, s0, n, xoff, xa, xb, width, block=False)
-            if d.approx:  # 大文件刚打开、金字塔还在后台建：先画抽样的样子，过一会儿再画准确的
+            if self.continuous:
+                r, approx = self._cont_envelope(ch, xa, xb, width)
+            else:
+                r = d.envelope(ch, s0, n, xoff, xa, xb, width, block=False)
+                approx = d.approx
+            if approx:  # 大文件刚打开、金字塔还在后台建：先画抽样的样子，过一会儿再画准确的
                 self._approx_timer.start()
             if r is None:
                 self.curves[ch].setData([], [])
@@ -2519,7 +2651,8 @@ class FileView(QtWidgets.QWidget):
             else:
                 if off.get(self.sweep):
                     r = (r[0], r[1] + np.float32(off[self.sweep]))
-                self.curves[ch].setData(r[0], r[1], skipFiniteCheck=True)
+                self.curves[ch].setData(r[0], r[1], connect="finite" if self._real_time() else "all",
+                                        skipFiniteCheck=not self._real_time())
                 self.disp[ch] = r
             if multi:
                 xs, ys = [], []
@@ -2571,10 +2704,10 @@ class FileView(QtWidgets.QWidget):
             for ch, cc in enumerate(self.cmd_curves):
                 xs, ys = [], []
                 if self.continuous:
-                    L = d.sweep_starts
+                    L = self._sweep_x()
                     if d.sweep_count <= 2000:
                         for s in range(d.sweep_count):
-                            t0 = L[s] / d.fs
+                            t0 = L[s]
                             if t0 > xb or t0 + d.sweep_lens[s] / d.fs < xa:
                                 continue
                             y = d.cmd(ch, s)
@@ -2628,7 +2761,7 @@ class FileView(QtWidgets.QWidget):
         d = self.data
         name = self.names[self.active_ch]
         if self.continuous:
-            t = f"{'拼接' if d.sweep_count > 1 else '连续'} {d.npts / d.fs:.3f} s"
+            t = f"{self.display_mode_name()} {self._x_extent()[1]:.3f} s"
             if d.sweep_count > 1:
                 t += f" · {d.sweep_count} 条 sweep"
         else:
@@ -2649,16 +2782,16 @@ class FileView(QtWidgets.QWidget):
         self.info.emit(t)
 
     def _tag_x(self, i):
-        a, d = self.abf, self.data
+        d = self.data
+        sw, off = d.tag_pos[i]
         if d.sweep_count <= 1:
-            return float(a.tagTimesSec[i])
-        ts = a.tagSweeps[i]
+            return off
+        if self._real_time():
+            return float(d.sweep_times[sw] + off)
+        off = float(np.clip(off, 0.0, d.sweep_lens[sw] / d.fs))  # 拼接 / sweep 显示里空档没有位置，贴到 sweep 边上
         if self.continuous:
-            return float(ts * a.sweepLengthSec)
-        sw = int(np.floor(ts))
-        if sw != self.sweep:
-            return None
-        return float((ts - sw) * a.sweepLengthSec)
+            return float(d.sweep_starts[sw] / d.fs + off)
+        return off if sw == self.sweep else None
 
     def _draw_tags(self):
         if not hasattr(self, "tag_marks"):
@@ -2824,7 +2957,8 @@ class FileView(QtWidgets.QWidget):
             return
         x = self.cursor_pos[c]
         if kind == "sample":
-            x = (round(x * self.data.fs) + k) / self.data.fs
+            s0, n, _ = self._segments()[0]
+            x = float(self._index_t(self._index_at(x) + k, s0))
         else:
             x += k * (20 if kind == "big" else 1) * self.plots[0].vb.viewPixelSize()[0]
         self.move_cursor_to(c, x)
@@ -2960,7 +3094,7 @@ class FileView(QtWidgets.QWidget):
         d = self.data
         s = int(np.clip(s, 0, d.sweep_count - 1))
         if self.continuous and d.sweep_count > 1:
-            t0 = d.sweep_starts[s] / d.fs
+            t0 = float(self._sweep_x()[s])
             self.plots[0].setXRange(t0, t0 + d.sweep_lens[s] / d.fs, padding=0)
         if not self.sweep_sel[s] and not (self.overlay and self.overlay_all):
             self.sweep_sel[s] = True  # 直接跳到列表外的 sweep：把它加回列表
@@ -3016,7 +3150,7 @@ class FileView(QtWidgets.QWidget):
             self.status.emit("这个文件只有一条 sweep", 2000)
             return False
         if self.continuous:
-            self.status.emit("拼接显示下没有单独的 sweep，按 T 切回 sweep 显示", 2500)
+            self.status.emit(f"{self.display_mode_name()}显示下没有单独的 sweep，按 T 切回 sweep 显示", 2500)
             return False
         return True
 
@@ -3190,11 +3324,79 @@ class FileView(QtWidgets.QWidget):
         self.continuous = on
         self._update_x_axes()
         if on:
-            t0 = d.sweep_starts[self.sweep] / d.fs
+            t0 = float(self._sweep_x()[self.sweep])
             self.plots[0].setXRange(t0, t0 + d.sweep_lens[self.sweep] / d.fs, padding=0)
         else:
             self.plots[0].setXRange(*self._x_extent(), padding=0)
         self._content_changed()
+
+    def set_display_mode(self, mode):
+        """视图 ▸ 数据显示（Clampfit 的 View > Data Display）：'sweeps' / 'continuous' / 'concat'。"""
+        if self.data.sweep_count <= 1 or mode == self.display_mode():
+            return
+        if mode == "sweeps":
+            self.cb_cont.setChecked(False)
+            return
+        real = mode == "continuous"
+        if not self.continuous:
+            self.cont_real = real
+            self.cb_cont.setChecked(True)
+            return
+        self._switch_cont_kind(real)
+
+    @view_step
+    def _switch_cont_kind(self, real):
+        """连续 ↔ 拼接：视野、cursor 都按样点号换算过去，看的还是同一段数据。"""
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        i0, i1 = self._t2i(x0), self._t2i(x1)
+        cur = {k: self._t2i(t) for k, t in self.cursor_pos.items() if t is not None}
+        self.cont_real = real
+        for key in [k for k in self.fits if k[1] is None]:
+            self.fits.pop(key)
+        for key in [k for k in self.events if k[1] is None]:
+            self.events.pop(key)
+        a, b = float(self._i2t(i0)), float(self._i2t(i1))
+        self.plots[0].setXRange(a, b if b > a else a + (x1 - x0), padding=0)
+        for k, i in cur.items():
+            self._set_cursor(k, float(self._i2t(i)))
+        self._update_x_axes()
+        self._content_changed()
+        self._refresh_cursor_visibility()
+
+    def cursor_rows(self):
+        """Append / Write Cursors（F9 / ⇧F9）：每个显示的通道一行，4 根 cursor 的时间、数值和两对的差。"""
+        d = self.data
+        pos = self.cursor_pos
+        chans = [ch for ch, cb in enumerate(self.ch_checks) if cb.isChecked()]
+        sw = "—" if self.continuous and d.sweep_count > 1 else self.sweep + 1
+        rows = []
+        for ch in chans:
+            r = [os.path.basename(d.path), sw, self.names[ch], self.abf.adcUnits[ch]]
+            val = {}
+            for k in (1, 2, 3, 4):
+                t = pos.get(k)
+                if t is None:
+                    r += ["—", "—"]
+                else:
+                    val[k] = d.value(ch, self._index_at(t))
+                    r += [float(t), float(val[k])]
+            for p, q in ((1, 2), (3, 4)):
+                if p in val and q in val:
+                    r += [float(pos[q] - pos[p]), float(val[q] - val[p])]
+                else:
+                    r += ["—", "—"]
+            rows.append(r)
+        return rows
+
+    def write_cursors(self, append=True):
+        rows = self.cursor_rows()
+        if not any(self.cursor_pos.get(k) is not None for k in (1, 2, 3, 4)):
+            self.status.emit("还没有放置 cursor", 2000)
+            return
+        win = self.window()
+        if hasattr(win, "show_results"):
+            win.show_results(rows, "Cursors", CURSOR_COLUMNS, replace=0 if append else len(rows))
+        self.status.emit("Cursor 读数已" + ("追加" if append else "写入") + "到结果窗口", 2000)
 
     def _set_overlay(self, on):
         self.overlay = on
@@ -3348,13 +3550,17 @@ class FileView(QtWidgets.QWidget):
         s0, n, xoff = self._segments()[0]
         width = max(int(self.ov_box.width()), 200)
         # 金字塔还没建好时先用抽样（和主图抽的是同一批点，读过的页已经在缓存里），过一会儿再刷新
-        r = d.envelope(ch, s0, n, xoff, lo, hi, width, block=False)
-        if d.approx:
+        if self.continuous:
+            r, approx = self._cont_envelope(ch, lo, hi, width)
+        else:
+            r = d.envelope(ch, s0, n, xoff, lo, hi, width, block=False)
+            approx = d.approx
+        if approx:
             self._ov_timer.start(300)
         if r is None or not len(r[1]):
             self.ov_curve.setData([], [])
         else:
-            self.ov_curve.setData(r[0], r[1], skipFiniteCheck=True)
+            self.ov_curve.setData(r[0], r[1], connect="finite")
             y = np.asarray(r[1])
             if np.isfinite(y).any():
                 y0, y1 = float(np.nanmin(y)), float(np.nanmax(y))
@@ -3424,9 +3630,11 @@ class FileView(QtWidgets.QWidget):
             m.addAction("设置 X 轴范围…（双击坐标轴）", lambda: self._axis_range_dialog(ax, vb))
             if self.data.sweep_count > 1:
                 m.addSeparator()
-                a = m.addAction("连续显示 (Continuous)", lambda: self.toggle("cont"))
-                a.setCheckable(True)
-                a.setChecked(self.continuous)
+                for mode, text in (("sweeps", "Sweep 显示"), ("continuous", "连续显示 (Continuous)"),
+                                   ("concat", "拼接显示 (Concatenated)")):
+                    a = m.addAction(text, lambda mode=mode: self.set_display_mode(mode))
+                    a.setCheckable(True)
+                    a.setChecked(self.display_mode() == mode)
         else:
             m.addAction("自动缩放 (Auto Scale)", lambda: self._axis_autoscale(ax, vb))
             m.addAction("满量程 (Full Scale)", lambda: self.full_scale_y(vb))
@@ -3714,19 +3922,22 @@ class FileView(QtWidgets.QWidget):
         name = os.path.basename(d.path)
         rows = []
         for s, s0, n in segs:
-            i0 = s0 + int(np.clip(round(reg[0] * d.fs), 0, n - 1))
-            i1 = s0 + int(np.clip(round(reg[1] * d.fs), 0, n - 1)) + 1
+            i0 = self._t_index(reg[0], s0, n)
+            i1 = self._t_index(reg[1], s0, n) + 1
+            t0 = float(self._index_t(i0, s0))
             for ch in chans:
                 b = base_val if base == 3 else 0.0
                 if bpair is not None:
-                    j0 = s0 + int(np.clip(round(bpair[0] * d.fs), 0, n - 1))
-                    j1 = s0 + int(np.clip(round(bpair[1] * d.fs), 0, n - 1)) + 1
+                    j0 = self._t_index(bpair[0], s0, n)
+                    j1 = self._t_index(bpair[1], s0, n) + 1
                     b = float(d.scaled(ch, j0, j1).mean(dtype=np.float64))
-                r = segment_stats(d.scaled(ch, i0, i1), d.fs, (i0 - s0) / d.fs, b, pol)
+                r = segment_stats(d.scaled(ch, i0, i1), d.fs, t0, b, pol)
                 if r is None:
                     continue
+                if self._real_time():  # 区间跨过空档时，峰的时间要按样点号重新换算
+                    r["peak_t"] = float(self._i2t(i0 + int(round((r["peak_t"] - t0) * d.fs))))
                 rows.append([name, "—" if s is None else s + 1, self.names[ch], self.abf.adcUnits[ch],
-                             (i0 - s0) / d.fs, (i1 - 1 - s0) / d.fs, r["base"], r["peak"], r["peak_t"], r["anti"],
+                             t0, float(self._index_t(i1 - 1, s0)), r["base"], r["peak"], r["peak_t"], r["anti"],
                              r["mean"], r["sd"], r["area"], r["rise"], r["hw"], r["up"], r["down"],
                              r["max"], r["min"]])
         return rows
@@ -4091,13 +4302,13 @@ class FileView(QtWidgets.QWidget):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
             for s, s0, n in segs:
-                i0 = int(np.clip(round(t0 * d.fs), 0, n - 1))
-                i1 = int(np.clip(round(t1 * d.fs), 0, n - 1)) + 1
+                i0 = self._t_index(t0, s0, n)
+                i1 = self._t_index(t1, s0, n) + 1
                 if i1 - i0 < 4:
                     continue
-                x = np.arange(i0, i1) / d.fs
+                x = np.asarray(self._index_t(np.arange(i0, i1), s0), dtype=np.float64)
                 for ch in chans:
-                    p, yf = fit_curve(x, d.scaled(ch, s0 + i0, s0 + i1), func)
+                    p, yf = fit_curve(x, d.scaled(ch, i0, i1), func)
                     self.fits[(ch, s)] = (x, yf.astype(np.float32))
                     g = p.get
                     rows.append([name, "—" if s is None else s + 1, self.names[ch], FIT_FUNCS[func].split()[0],
@@ -4136,14 +4347,13 @@ class FileView(QtWidgets.QWidget):
             if region == 0:
                 out.append((s, s0, s0 + n))
             else:
-                a = int(np.clip(round(t0 * d.fs), 0, n - 1))
-                b = int(np.clip(round(t1 * d.fs), 0, n - 1)) + 1
-                out.append((s, s0 + a, s0 + b))
+                out.append((s, self._t_index(t0, s0, n), self._t_index(t1, s0, n) + 1))
         return out
 
     def event_dialog(self):
         ch = self.active_ch
         y = self.disp.get(ch, (None, np.array([])))[1]
+        y = np.asarray(y)[np.isfinite(y)] if len(y) else y
         if len(y):
             med, lo, hi = float(np.median(y)), float(np.min(y)), float(np.max(y))
         else:
@@ -4178,13 +4388,13 @@ class FileView(QtWidgets.QWidget):
             s0 = 0 if s is None else int(d.sweep_starts[s])
             y = d.scaled(ch, a, b)
             ev = detect_events(y, d.fs, threshold, baseline, direction, min_gap)
-            pk_t = np.array([(a - s0 + e[1]) / d.fs for e in ev])
+            pk_t = np.asarray(self._index_t(np.array([a + e[1] for e in ev], dtype=np.int64), s0), dtype=np.float64)
             pk_v = np.array([float(y[e[1]]) for e in ev])
             self.events[(ch, s)] = (pk_t, pk_v.astype(np.float32))
             prev = None
             amps, hws, gaps = [], [], []
             for k, (st, pk, hw) in enumerate(ev):
-                t_st, t_pk = (a - s0 + st) / d.fs, (a - s0 + pk) / d.fs
+                t_st, t_pk = float(self._index_t(a + st, s0)), float(self._index_t(a + pk, s0))
                 amp = float(y[pk]) - baseline
                 gap_ms = (t_pk - prev) * 1e3 if prev is not None else "—"
                 rows.append([name, "—" if s is None else s + 1, self.names[ch], k + 1, t_st, t_pk, float(y[pk]), amp,
@@ -4332,7 +4542,8 @@ class FileView(QtWidgets.QWidget):
         if kind == "time":
             x = pos + amount if rel else amount
         elif kind == "sample":
-            x = (round(pos * d.fs) + amount) / d.fs if rel else amount / d.fs
+            s0, n, _ = self._segments()[0]
+            x = float(self._index_t(self._index_at(pos) + amount if rel else s0 + amount, s0))
         else:
             n = len(self.abf.tagComments)
             if not n:
@@ -4343,7 +4554,7 @@ class FileView(QtWidgets.QWidget):
                 return
             self._cursor_tag[c] = i
             if not self.continuous and d.sweep_count > 1:
-                self.set_sweep(int(np.floor(self.abf.tagSweeps[i])))
+                self.set_sweep(d.tag_pos[i][0])
             x = self._tag_x(i)
             if x is None:
                 return
@@ -4388,7 +4599,7 @@ class FileView(QtWidgets.QWidget):
             getattr(getattr(a, "_headerV1", None), "nTagType", None) or []
         rows = []
         for i in range(n):
-            sw = int(np.floor(a.tagSweeps[i])) + 1 if self.data.sweep_count > 1 else ""
+            sw = self.data.tag_pos[i][0] + 1 if self.data.sweep_count > 1 else ""
             ty = TAG_TYPES.get(types[i], str(types[i])) if i < len(types) and types[i] is not None else ""
             rows.append((i + 1, sw, f"{a.tagTimesSec[i]:.4f}", ty, a.tagComments[i]))
         dlg = ListPickDialog("转到 tag (Go to Tag)", ["Tag #", "Sweep #", "时间 (s)", "类型", "注释"], rows,
@@ -4511,7 +4722,7 @@ class FileView(QtWidgets.QWidget):
         x0, x1 = self.plots[0].vb.viewRange()[0]
         w = x1 - x0
         if not self.continuous and self.data.sweep_count > 1:
-            self.set_sweep(int(np.floor(a.tagSweeps[i])))
+            self.set_sweep(self.data.tag_pos[i][0])
         x = self._tag_x(i)
         if x is None:
             return
@@ -4528,6 +4739,57 @@ class FileView(QtWidgets.QWidget):
             return
         cur = self._current_tag if self._current_tag is not None else (-1 if k > 0 else n)
         self.jump_to_tag(int(np.clip(cur + k, 0, n - 1)))
+
+    def _reference_tag(self, x0, x1):
+        """对齐跳 tag 的参照：当前 tag 在视野里就用它，否则用视野里离中间最近的 tag；视野里没有 tag 返回 None。"""
+        c = self._current_tag
+        if c is not None and c < len(self.abf.tagComments):
+            x = self._tag_x(c)
+            if x is not None and x0 <= x <= x1:
+                return c
+        mid, best = (x0 + x1) / 2, None
+        for i in range(len(self.abf.tagComments)):
+            x = self._tag_x(i)
+            if x is not None and x0 <= x <= x1 and (best is None or abs(x - mid) < best[0]):
+                best = (abs(x - mid), i)
+        return None if best is None else best[1]
+
+    @view_step
+    def step_tag_aligned(self, k):
+        """N / ⇧N：跳到下一个 / 上一个 tag，并让它停在当前 tag 在屏幕上的位置（缩放不变），
+        方便逐个刺激比较波形。视野里的 cursor 跟着一起移，读数对着同一段相对位置。"""
+        n = len(self.abf.tagComments)
+        if not n:
+            self.status.emit("这个文件没有 tag", 2000)
+            return
+        x0, x1 = self.plots[0].vb.viewRange()[0]
+        ref = self._reference_tag(x0, x1)
+        if ref is None:  # 视野里没有 tag：退回普通的跳 tag（居中）
+            self.next_tag(k)
+            return
+        j = ref + k
+        if not 0 <= j < n:
+            self.status.emit("已经是最后一个 tag" if k > 0 else "已经是第一个 tag", 1500)
+            return
+        xr = self._tag_x(ref)
+        if not self.continuous and self.data.sweep_count > 1:
+            self.set_sweep(self.data.tag_pos[j][0])
+        xj = self._tag_x(j)
+        if xj is None:
+            return
+        dx = xj - xr
+        self.plots[0].setXRange(x0 + dx, x1 + dx, padding=0)
+        lo, hi = self._x_extent()
+        for c, t in list(self.cursor_pos.items()):
+            if t is not None and x0 <= t <= x1:
+                self._set_cursor(c, float(np.clip(t + dx, lo, hi)))
+        self._refresh_cursor_visibility()
+        self._schedule_readout()
+        self._current_tag = j
+        self._draw_tags()
+        self.tag_list.setCurrentRow(j)
+        a = self.abf
+        self.status.emit(f"Tag {j + 1} / {n}: {a.tagComments[j]}  @ {a.tagTimesSec[j]:.3f} s（Δ {dx:.4g} s）", 4000)
 
     def _on_mouse(self, p, pos):
         if not p.sceneBoundingRect().contains(pos):
@@ -4790,7 +5052,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "下一个数据文件", lambda: self.step_file(+1), "F8", alias=("]",))
         act(m, "上一个数据文件", lambda: self.step_file(-1), "Shift+F8", alias=("[",))
         m.addSeparator()
-        act(m, "文件头信息…", v("show_header"), "I")
+        act(m, "文件头信息…", v("show_header"), "I", alias=("Alt+Return",))
         act(m, "导出图片…", v("export_image"), "Ctrl+E")
         act(m, "导出为 ATF（Clampfit 文本）…", v("export_atf"))
         act(m, "存成 ABF（当前通道）…", v("save_abf"), "Ctrl+S")
@@ -4807,7 +5069,11 @@ class MainWindow(QtWidgets.QMainWindow):
         act(m, "复制 cursor 读数", v("copy_readout"), "Ctrl+Shift+C")
 
         m = mb.addMenu("视图")
-        act(m, "拼接显示 (Concatenated)", v("toggle", "cont"), "T", check=lambda w: w.continuous)
+        act(m, "切换 Sweep / 连续显示", v("toggle", "cont"), "T", check=lambda w: w.continuous)
+        dm = m.addMenu("数据显示 (Data Display)")
+        for mode, text in (("sweeps", "Sweep (Sweeps)"), ("continuous", "连续，按真实时间 (Continuous)"),
+                           ("concat", "拼接，首尾相接 (Concatenated)")):
+            act(dm, text, v("set_display_mode", mode), check=lambda w, mode=mode: w.display_mode() == mode)
         m.addSeparator()
         act(m, "上一个 sweep", v("step", -1), ",", alias=("<",))
         act(m, "下一个 sweep", v("step", +1), ".", alias=(">",))
@@ -4888,9 +5154,14 @@ class MainWindow(QtWidgets.QMainWindow):
         act(c, "反向重复", v("repeat_move", -1), "Shift+F4")
         act(c, "转到 cursor…", v("go_to_cursor"))
         act(c, "把 cursor 拉到视野内", v("bring_cursors"))
+        c.addSeparator()
+        act(c, "追加 cursor 读数到结果 (Append Cursors)", v("write_cursors", True), "F9")
+        act(c, "覆盖写入 cursor 读数 (Write Cursors)", v("write_cursors", False), "Shift+F9")
         act(m, "转到 tag…", v("go_to_tag"), "Ctrl+Shift+G")
         act(m, "下一个 tag", v("next_tag", +1), "G")
         act(m, "上一个 tag", v("next_tag", -1), "Shift+G")
+        act(m, "下一个 tag，停在同一屏幕位置", v("step_tag_aligned", +1), "N")
+        act(m, "上一个 tag，停在同一屏幕位置", v("step_tag_aligned", -1), "Shift+N")
 
         self.window_menu = mb.addMenu("窗口")
         self.window_menu.aboutToShow.connect(self._fill_window_menu)
@@ -4910,6 +5181,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alias("Ctrl+Left", v("arrow", -1, "sample"))
         self._alias("Ctrl+Right", v("arrow", +1, "sample"))
         self._alias(QtGui.QKeySequence.NextChild, lambda: self._cycle_tab(+1))
+        self._alias("Ctrl+F6", lambda: self._cycle_tab(+1))  # Clampfit 的 Next / Previous Window
+        self._alias("Ctrl+Shift+F6", lambda: self._cycle_tab(-1))
         self._alias(QtGui.QKeySequence.PreviousChild, lambda: self._cycle_tab(-1))
         if sys.platform == "darwin":
             self._alias("Meta+Tab", lambda: self._cycle_tab(+1))
@@ -4966,11 +5239,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.view()._update_readout(force=True)
         self._sync_checks()
 
-    def show_results(self, rows=None, sheet="统计", columns=STAT_COLUMNS):
+    def show_results(self, rows=None, sheet="统计", columns=STAT_COLUMNS, replace=0):
         if self.results is None:
             self.results = ResultsWindow(self)
         if rows:
-            self.results.add_rows(rows, sheet, columns)
+            self.results.add_rows(rows, sheet, columns, replace)
         self.results.show()
         self.results.raise_()
 
@@ -5239,6 +5512,9 @@ def main():
                 for which in ("cont", "overlay", "cmd"):
                     v.toggle(which)
                     v.toggle(which)
+                for mode in ("continuous", "concat", "continuous", "sweeps"):
+                    v.set_display_mode(mode)
+                    ok = ok and v.display_mode() == (mode if v.data.sweep_count > 1 else "continuous")
                 v.auto_all()
                 x_full = tuple(v.plots[0].vb.viewRange()[0])
                 v.zoom_x(0.5)
