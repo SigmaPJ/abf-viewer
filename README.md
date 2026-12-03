@@ -1,5 +1,7 @@
 # Gigaseal
 
+<img src="assets/icon.png" width="128" align="right" alt="Gigaseal icon">
+
 **Gigaseal**（千兆封接，膜片钳的那个 GΩ seal）是一个在 **macOS** 上快速查看 Axon Binary Format（`.abf`，pClamp / Clampex 记录）电生理数据的小工具，浏览体验参考 Clampfit。
 
 *Gigaseal — a fast, Clampfit-style viewer for Axon `.abf` electrophysiology files on macOS (also runs from source on Windows/Linux).*

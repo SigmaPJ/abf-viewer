@@ -51,6 +51,9 @@
 ## 打包 / 发布
 
 - `packaging/build_macos.sh`：PyInstaller → .app（写 Info.plist 的 .abf 文件类型、ad-hoc 签名）→ hdiutil 生成 dmg。
+- 图标（0.4.4）：`packaging/make_icons.py` 用 QPainter 画 `assets/icon.png`（App：微电极触膜 + 封接点发亮）和 `assets/abf_doc.png`
+  （.abf 文档：白色文档页 + App 图标 + “ABF”）。打包时转成 icns，`abf_doc.icns` 放进 Resources，
+  `CFBundleTypeIconFile` / `UTTypeIconFile` 指向它，Gigaseal 是默认程序时 Finder 里 .abf 就显示这个图标。
 - `.github/workflows/release.yml`：推送到 main（忽略 *.md 和 docs/）时在 `macos-15`（arm64）和 `macos-15-intel` 上构建 dmg，作为 Artifacts；
   GitHub 上发布 Release（标签 `vX.Y.Z`）时自动把 dmg 附到 Release。发新版前记得改 `__version__`。
 

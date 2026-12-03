@@ -11,12 +11,18 @@ DMG="dist/Gigaseal-${VERSION}-macOS-${ARCH}.dmg"
 echo "==> Gigaseal ${VERSION} (${ARCH})"
 
 rm -rf build dist
-mkdir -p build/icon.iconset
-for s in 16 32 128 256 512; do
-  sips -z $s $s assets/icon.png --out "build/icon.iconset/icon_${s}x${s}.png" >/dev/null
-  sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "build/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
-done
-iconutil -c icns build/icon.iconset -o build/icon.icns
+# 1024 px 的 png → icns（图标本身由 packaging/make_icons.py 画）
+make_icns() {
+  local src="$1" out="$2" set="build/$(basename "$2" .icns).iconset"
+  mkdir -p "$set"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$src" --out "$set/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s * 2)) $((s * 2)) "$src" --out "$set/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$out"
+}
+make_icns assets/icon.png build/icon.icns
+make_icns assets/abf_doc.png build/abf_doc.icns
 
 ${PYTHON:-python3} -m PyInstaller --noconfirm --windowed --name "$APP" \
   --icon build/icon.icns \
@@ -25,11 +31,12 @@ ${PYTHON:-python3} -m PyInstaller --noconfirm --windowed --name "$APP" \
   abfview.py
 
 PLIST="dist/$APP.app/Contents/Info.plist"
+cp build/abf_doc.icns "dist/$APP.app/Contents/Resources/abf_doc.icns"  # Finder 里 .abf 文件的图标
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace NSHighResolutionCapable -bool true "$PLIST"
-plutil -replace UTImportedTypeDeclarations -json '[{"UTTypeIdentifier":"com.axon.abf","UTTypeDescription":"Axon Binary File","UTTypeConformsTo":["public.data"],"UTTypeTagSpecification":{"public.filename-extension":["abf","ABF"]}}]' "$PLIST"
-plutil -replace CFBundleDocumentTypes -json '[{"CFBundleTypeName":"Axon Binary File","CFBundleTypeRole":"Viewer","LSHandlerRank":"Owner","LSItemContentTypes":["com.axon.abf"]}]' "$PLIST"
+plutil -replace UTImportedTypeDeclarations -json '[{"UTTypeIdentifier":"com.axon.abf","UTTypeDescription":"Axon Binary File","UTTypeConformsTo":["public.data"],"UTTypeIconFile":"abf_doc.icns","UTTypeTagSpecification":{"public.filename-extension":["abf","ABF"]}}]' "$PLIST"
+plutil -replace CFBundleDocumentTypes -json '[{"CFBundleTypeName":"Axon Binary File","CFBundleTypeRole":"Viewer","CFBundleTypeIconFile":"abf_doc.icns","LSHandlerRank":"Owner","LSItemContentTypes":["com.axon.abf"]}]' "$PLIST"
 codesign --force --deep --sign - "dist/$APP.app"
 
 echo "==> DMG"
