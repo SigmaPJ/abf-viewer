@@ -8,11 +8,31 @@
   支持变长 sweep（`_synchArraySection.lLength`）。后台线程建多级 min/max 金字塔（基础 bin 8，每级 ×4）；
   `envelope()` 只返回屏幕像素量级的点（金字塔没建好时对可见区间现场求 min/max，不阻塞）。
   命令波形用 `abf.stimulusByChannel[ch].stimulusWaveform(sweep)`（不需要加载数据）。
-- `DragAxis(pg.AxisItem)`：坐标轴鼠标交互（当前：左键拖动 = 橡皮筋拉伸 scale，Shift = 平移，双击 = 该轴自动缩放）。
+- `DragAxis(pg.AxisItem)`：Clampfit 式坐标轴——左键沿轴拖出一段 = 缩放到该段（FileView 画选区带），⇧ = 平移，⌥ = 橡皮筋拉伸，
+  双击 = 范围对话框，右键 = 菜单；`shape()` 只返回坐标轴本身（开 grid 时 boundingRect 盖住整个绘图区）。轴上挂 `AxisButton` 小三角。
+- `DataBox(pg.ViewBox)`：⌘/Ctrl+拖动 = 区域缩放（临时切 RectMode，`showAxRect` 不留边），⇧+单击 = Bring Cursors，右键 = 中文菜单。
+- `OverviewBox` + `ViewRegion`：底部缩略图和视窗框；`ViewRegion` 自己判断是否按在两边 6 px 内（不靠 pyqtgraph 的 hover 选线）。
+  注意 LinearRegionItem 松手时只发 `sigRegionChangeFinished`，两个信号都要接。
+- 缩放历史：`_view_changed` 把一串连续变化（拖动、滚轮）合成一步；键盘 / 按钮 / 框选这类一次性操作用 `@view_step` 各算一步。
 - `FileView`：一个标签页 = 一个文件。左侧 `QSplitter` 竖排每个通道一个 `PlotWidget`（x 轴联动），可选命令波形面板；右侧面板（信息、sweep、通道、范围输入、cursor 读数、tag 列表）。
   曲线用 `PlotCurveItem`，`_redraw_curves()` 在 x 范围变化/尺寸变化时按可见区间重新取 envelope（QTimer 合并）。
   叠加模式把所有 sweep 拼成一条带 NaN 的曲线（`connect="finite"`）。4 根 cursor（1-2、3-4 两对），读数用 memmap 直接算。
-- `MainWindow`：`QTabWidget` 标签页、窗口级快捷键（转发到当前 FileView）、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
+- sweep 显示模型（0.4.0）：`overlay`（叠加开关）+ `overlay_all`（叠加时显示全部还是只显示 `sweep_sel`）+ `sweep_sel`（Select Sweeps / ⌫ 隐藏）。
+  `shown_sweeps()` 给出正在画的 sweep，`_nav_sweeps()` 给出 , . 能走到的；列表模式下当前 sweep 必须在列表里（`_ensure_active_listed`）。
+  `dist` = Distribute Traces 每个通道的间距（只影响显示）；`active_ch` = 当前通道（信号栏深灰，键盘 Y 缩放 / 平移、缩略图、统计默认用它）。
+- Cursor（0.4.0）：每根 cursor 有一组 InfiniteLine（cursor 条里带三角 marker 的一根 + 每个绘图区一根，绘图区里的带 InfLineLabel 做数值框）。
+  `active_cursor` = 有焦点的 cursor（方向键移动），Esc / 单击绘图区取消。`CursorDialog` = Move To，`_last_move` 给 F4。
+- `DerivedData(AbfData)`：分析结果放内存（float32，gain=1），平均 / 基线校正 / 滤波 / 减对照都生成它，`MainWindow.open_data()` 开新标签页。
+  `write_abf1()` 自己写 ABF1（int16，缩放按数据范围；pyabf 读不了 float ABF1），`write_atf()` 写 ATF。
+- `AbfData.close()`：后台线程还在建金字塔时不能关 memmap（会段错误），交给线程结束时关。
+- 拟合：`fit_curve()` 用 variable projection（τ 固定时 A、C 线性最小二乘）+ 自带的 `_nelder_mead`，不依赖 scipy。
+  结果窗口 `ResultsWindow` 分页（统计 / 拟合）。
+- 分析：`segment_stats()` 是纯函数（方便测）；`compute_statistics()` 生成结果行，`ResultsWindow` 显示；`average_trace()` 缓存平均。
+- `DocArea(QMdiArea)`：多文档区，对外是 QTabWidget 那套接口（count / widget / currentIndex / addTab / removeTab…），
+  所以 `MainWindow.tabs` 名字没改。`DocWindow.closeEvent` 先 ignore 再推迟交给 `close_tab`（要释放数据）；F8 用 `replaceWidget` 原地换。
+- `MainWindow`：菜单栏（文件 / 编辑 / 视图 / 分析 / 工具 / 窗口 / 帮助，快捷键挂在 QAction 上，别名键用 `_alias` 的 QShortcut——
+  同一个键不能既是菜单快捷键又是 QShortcut，否则两边都不触发）、`QTabWidget` 标签页、拖放、`[`/`]` 换同文件夹文件并保留视图状态。
+  Enter 不做成快捷键（会抢走输入框的回车），在 `keyPressEvent` 里处理。右侧信息面板默认隐藏（P），状态存 QSettings。
 - `App`：处理 macOS `QFileOpenEvent`（Finder 双击 .abf → 新标签页）。
 - `--selftest file...`：打开文件、切换各种模式、打印 `SELFTEST OK` 后退出（CI 用）。
 
@@ -31,15 +51,31 @@
 - `.github/workflows/release.yml`：推送到 main（忽略 *.md 和 docs/）时在 `macos-15`（arm64）和 `macos-15-intel` 上构建 dmg，作为 Artifacts；
   GitHub 上发布 Release（标签 `vX.Y.Z`）时自动把 dmg 附到 Release。发新版前记得改 `__version__`。
 
-## 待做（用户 2026-12-02 提出，优先）
+## Clampfit 参考
 
-用户原话：“win 里面不是这个逻辑，放大缩小一定是在坐标轴上拖动一部分区域才能放大缩小的，并且有根据数据自适应显示 y 和显示全局数据等等的这种按钮，非常方便，拖动的时候是有左右的拉条可以拖动的，当然我推荐你可以用缩略图可能还更方便”
+- 用户本地有 pCLAMP 11.2.2 安装包（`/Volumes/NERCN电生理/常用软件/pCLAMP_11_2_2.exe`）。`7zz e` 能直接解出
+  `data/OFFLINE/3E319FE2/FF14AB17/clampfit.chm`，再 `7zz x` 得到 HTML 帮助；最有用的是
+  `Analysis_Window_Shortcuts.htm`（各区域鼠标操作）和 `Keyboard_and_Mouse_Shortcuts.htm`（快捷键表）。
+- 只做静态分析，对齐操作习惯；不要把 Molecular Devices 的图标 / 图片 / 文本放进这个公开仓库。
 
-1. **坐标轴框选缩放（Clampfit 逻辑）**：在 X 轴或 Y 轴上按住左键拖出一段区间，松开后该轴缩放到这段区间；拖动过程中在图上显示半透明的选区带。
-   替换掉现在的“橡皮筋拉伸”（可以保留到 Option+拖动）；Shift+拖动 平移、双击坐标轴 自动缩放 可保留。
-2. **工具栏按钮**（绘图区上方）：全局显示（X 全程 + Y 适配）、Y 自适应当前可见数据、X 全程、X/Y 放大缩小、
-   **上一视图（缩放历史，可撤销）**，可以加一个“Y 跟随”开关（翻 sweep 或平移时自动适配 Y）。按钮要有 tooltip 和对应快捷键。
-3. **缩略图 / 拉条**：绘图区底部加一条概览图（overview），显示整条 sweep 或整个文件的全貌，
-   用可拖动的区域框（`pg.LinearRegionItem`）表示当前视窗：拖动框 = 平移，拖动框的两边 = 缩放，点击概览其他位置 = 跳转过去。
-   主视图范围变化时同步更新框的位置（注意防止循环触发）。可以在概览上也标出 tag。
-4. 改完后更新 README 的快捷键 / 鼠标操作说明和 `HELP_TEXT`，版本号升到 0.3.0。
+## 已完成（0.3.0，2026-12-02）
+
+坐标轴拖选缩放、⌘+拖动区域缩放、▲▼◀▶ 轴按钮、工具栏（上一视图 / 满量程 / X 全程 / Y 自动 / 全局适配 / ×2 / cursor 之间 / Y 跟随 / 框选 / 缩略图）、
+缩放历史、底部缩略图拉条、Clampfit 快捷键（, . Enter 0 F8 PgUp/PgDn）、Y 自动按 Clampfit 的 90% 占满。
+
+## 已完成（0.4.0，2026-12-03）
+
+Clampfit 式菜单栏和图标工具栏（图标是 `_icon_painter` 用 QPainter 自己画的）、cursor 条、信号栏、红 / 黑配色、单击选 sweep、
+Toggle Sweep List、Hide Sweep、Select Sweeps、Distribute Traces、拼接分隔线、当前通道、cursor 焦点 + 方向键、数值框、Cursor 属性 / F4、
+Go to Cursor、Go to Tag、窗口属性、统计 + 结果窗口、平均 sweep、复制图像。
+之后同一晚又加了：拟合、阈值检测、全点直方图、功率谱、Quick I-V、平均 / 基线 / 滤波 / 减对照 / 通道文件运算（新窗口）、
+ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、episodic 用 ms、打开即叠加全部 sweep。
+修了：关闭正在建金字塔的文件段错误、平直曲线画成虚线、上千 tag 打开慢、外接盘冷打开慢、超大区间分析吃内存。
+在用户 `/Volumes/NERCN电生理/` 的真实数据上（全部是单通道；gap-free / episodic；int16 和 float32）抽 55 个文件跑过全套操作，0 错误。
+
+## 可以继续做
+
+- 真正的 Continuous 显示（episodic 文件按真实时间、sweep 之间留空），现在的“拼接”是 Concatenated。
+- Analyze 菜单的其余部分：模板匹配的事件检测（现在只有阈值检测 `detect_events`）、更多拟合函数（Boltzmann 等）。
+- 交互测试：`QT_QPA_PLATFORM=offscreen python tests/interact_test.py . <file.abf> [<big.abf>]`（QTest 模拟真实鼠标，含 hover 预热和 60 Hz 限速；
+  新功能的用例在 `tests/interact_test_040.py`，在同一个命名空间里 exec）。测试用环境变量 `ABFVIEW_SETTINGS` 换一个 QSettings（`abfview-test`，开头清空），`--selftest` 用 `abfview-selftest`，不碰平时的设置。
