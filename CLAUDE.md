@@ -101,6 +101,12 @@ ATF / ABF 导出、打印、最近打开、偏好记忆、MDI 层叠 / 平铺、
 - ⌥↑↓ = 当前通道 Y 平移（Mac 笔记本没有 PgUp / PgDn），⌥←→ = X 平移 1/4 屏。测试：`tests/wheel_pan_test.py . <file.abf>`。
 - README 致谢 / 关于框：李硕师兄（做这个软件是他的点子）。
 
+## 已完成（0.4.5，2026-12-04）
+
+- 坐标轴 ▲▼ ◀▶ 按钮（`AxisButton`）放大成 22×20 的圆角小方块，整块都能点；Y 轴的 ▲▼ 放在坐标轴栏垂直正中（用户要求）。
+  `AXIS_WIDTH` 74 → 104，给按钮和 7 个字符的刻度数字留位置。测试：`tests/axis_button_test.py . <file.abf>`
+  （用 `generateDrawSpecs` 取 pyqtgraph 实际排好的刻度文字位置检查不重叠）。
+
 ## 可以继续做
 
 - Analyze 菜单的其余部分：模板匹配的事件检测（现在只有阈值检测 `detect_events`）、更多拟合函数（Boltzmann 等）。
