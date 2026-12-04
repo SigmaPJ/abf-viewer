@@ -23,7 +23,7 @@ import pyabf
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 APP_NAME = "Gigaseal"
 MODES = {1: "Event-driven (variable)", 2: "Event-driven (fixed)", 3: "Gap-free",
          4: "High-speed oscilloscope", 5: "Episodic"}
@@ -35,7 +35,7 @@ CURSOR_STYLE = {
     3: ("#16a085", QtCore.Qt.SolidLine),
     4: ("#16a085", QtCore.Qt.DashLine),
 }
-AXIS_WIDTH = 74
+AXIS_WIDTH = 104  # 信号栏 + ▲▼ 按钮（22 px）+ 7 个字符的刻度数字
 SEL_COLOR = "#e00000"               # Clampfit：选中（当前）的 sweep 是红的
 OTHER_PEN = (0, 0, 0)               # 其余 sweep 黑色（不透明：半透明折线在线段重叠处会变成虚线状）
 BAR_COLORS = ("#e2e2e2", "#6d7889")  # 信号栏：普通 / 当前通道（Clampfit 里当前信号的栏是深灰）
@@ -75,7 +75,7 @@ Sweep（照 Clampfit）
 缩放（绘图区上方工具栏有对应按钮）
   在坐标轴上拖出一段     该轴放大到这一段（鼠标是放大镜）
   ⌘ + 拖动绘图区       区域缩放（Zoom Area）
-  Y 轴栏左下 ▲ ▼        该通道 Y 放大 / 缩小 ×2（以中间为准）
+  Y 轴栏正中 ▲ ▼        该通道 Y 放大 / 缩小 ×2（以中间为准）
   X 轴左端 ◀ ▶         X 缩小 / 放大 ×2（左端不动）
   双击坐标轴           设置该轴范围；双击绘图区 = 窗口属性
   右键坐标轴 / 绘图区    菜单
@@ -996,11 +996,12 @@ def make_icon(name):
 
 
 class AxisButton(pg.GraphicsObject):
-    """坐标轴栏里的小三角按钮（Clampfit 式）：Y 轴 ▲▼ 以中间为准放大 / 缩小，X 轴 ◀▶ 以左端为准。"""
+    """坐标轴栏里的三角按钮（Clampfit 式）：Y 轴 ▲▼ 以中间为准放大 / 缩小，X 轴 ◀▶ 以左端为准。
+    整个圆角小方块（W×H）都能点，比三角形本身大一圈，好点中；悬停时变蓝。"""
 
-    SIZE = (11, 9)
-    POLYS = {"up": [(0, 9), (5.5, 0), (11, 9)], "down": [(0, 0), (5.5, 9), (11, 0)],
-             "left": [(9, 0), (0, 5.5), (9, 11)], "right": [(0, 0), (9, 5.5), (0, 11)]}
+    W, H = 22, 20
+    POLYS = {"up": [(5, 14.5), (11, 5.5), (17, 14.5)], "down": [(5, 5.5), (11, 14.5), (17, 5.5)],
+             "left": [(14.5, 4), (6.5, 10), (14.5, 16)], "right": [(7.5, 4), (15.5, 10), (7.5, 16)]}
 
     def __init__(self, direction, tip, callback, parent):
         super().__init__(parent)
@@ -1012,12 +1013,16 @@ class AxisButton(pg.GraphicsObject):
         self.setZValue(10)
 
     def boundingRect(self):
-        return QtCore.QRectF(-2, -2, 15, 15)
+        return QtCore.QRectF(0, 0, self.W, self.H)
 
     def paint(self, p, *args):
         p.setRenderHint(QtGui.QPainter.Antialiasing)
+        box = QtCore.QRectF(0.5, 0.5, self.W - 1, self.H - 1)
+        p.setPen(QtGui.QPen(QtGui.QColor("#2f6fd0" if self._hover else "#c5ccd6"), 1))
+        p.setBrush(QtGui.QColor("#dbe7fb" if self._hover else "#f3f5f8"))
+        p.drawRoundedRect(box, 4, 4)
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor("#2f6fd0" if self._hover else "#8a93a3"))
+        p.setBrush(QtGui.QColor("#2f6fd0" if self._hover else "#5b6573"))
         p.drawPolygon(self._poly)
 
     def hoverEvent(self, ev):
@@ -1114,12 +1119,14 @@ class DragAxis(pg.AxisItem):
     def _place_buttons(self):
         buttons = getattr(self, "_buttons", ())  # 基类构造时就会触发 resizeEvent
         r = self.mapRectFromParent(self.geometry())
-        n = len(buttons)
+        n, gap = len(buttons), 4
+        W, H = AxisButton.W, AxisButton.H
+        top = r.center().y() - (n * H + (n - 1) * gap) / 2
         for i, b in enumerate(buttons):
-            if self._ax() == 1:   # Y 轴：信号栏右边、坐标轴栏下端，上下排
-                b.setPos(r.left() + self._bar_width() + 3, r.bottom() - 13 * (n - i) - 1)
+            if self._ax() == 1:   # Y 轴：信号栏右边、坐标轴栏的垂直正中，上下排
+                b.setPos(r.left() + self._bar_width() + 2, top + i * (H + gap))
             else:                 # X 轴：在坐标轴左端外侧（Y 轴栏下面的角上），左右排
-                b.setPos(r.left() - 15 * (n - i) - 4, r.top() + 6)
+                b.setPos(r.left() - (W + gap) * (n - i) - 4, r.top() + 4)
 
     def _ax(self):
         return 0 if self.orientation in ("bottom", "top") else 1
